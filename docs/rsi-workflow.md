@@ -55,7 +55,7 @@ RSI（Recursive Self-Improvement，递归自我改进）是在 [Agent 驱动的�
 - 成图有变化但没有有效的评审结果（评审没运行、没写 `review.json`、`verdict` 不合法）→ 拒绝；
 - 其余情况提 PR，PR 里写明哪些变好了、哪些页的成图有变化。
 
-基线和候选在不同的 runner 上渲染。`improve` 在任何 Agent 运行之前导出 `pip freeze`，`candidate` 和 `judge` 按这份版本约束安装依赖，所以成图差异只来自代码。补丁改了 `requirements.txt`、和锁定版本冲突时，候选退回不加约束安装；两边依赖版本的差异会写进判定结果的 `env_diff` 和 PR 说明，提醒评审和维护者。
+基线和候选在不同的 runner 上渲染。`improve` 在任何 Agent 运行之前导出 `pip freeze`，`candidate` 和 `judge` 按这份版本约束安装依赖，所以成图差异只来自代码。补丁改了 `requirements.txt`、和锁定版本冲突时，候选退回不加约束安装。候选的依赖记录（安装方式和 `pip freeze`）在运行补丁里的测试之前就单独上传，补丁代码改不到它。两边依赖版本的差异（忽略 `pip`、`setuptools`、`wheel`）和「没按锁定版本安装」会写进判定结果的 `env_diff` 和 PR 说明，提醒评审和维护者。
 
 建议项只作参考（`SKILL.md`：别为凑指标改版式），所以门禁只要求它**不增加**，不要求减少。
 

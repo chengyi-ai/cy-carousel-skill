@@ -190,15 +190,20 @@ def probe(subject, note, out):
 VERDICTS = ("better", "same", "worse")
 
 
+# 打包工具本身：新版 pip 的 freeze 可能列出它们，两边版本不同也不影响渲染。
+FREEZE_IGNORE = {"pip", "setuptools", "wheel"}
+
+
 def parse_freeze(text):
-    """pip freeze 输出 → {包名小写: 版本行}。"""
+    """pip freeze 输出 → {包名小写: 版本行}，忽略打包工具。"""
     pkgs = {}
     for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
         name = line.split("==")[0].split(" @ ")[0].strip().lower().replace("_", "-")
-        pkgs[name] = line
+        if name not in FREEZE_IGNORE:
+            pkgs[name] = line
     return pkgs
 
 
@@ -206,6 +211,16 @@ def diff_freeze(base_text, cand_text):
     """两边依赖版本的差异，列成「包：基线 → 候选」。只当说明，不作为判定依据。"""
     a, b = parse_freeze(base_text), parse_freeze(cand_text)
     return [f"{name}：{a.get(name, '（无）')} → {b.get(name, '（无）')}" for name in sorted(set(a) | set(b)) if a.get(name) != b.get(name)]
+
+
+def deps_note(status):
+    """候选 job 记下的依赖安装方式：locked 表示按锁定版本安装；其他情况都要提醒。"""
+    status = status.strip()
+    if status == "locked":
+        return []
+    if status == "drifted":
+        return ["候选的依赖与锁定版本冲突，按不加约束的方式安装"]
+    return ["缺少候选的依赖安装记录，无法确认是否按锁定版本安装"]
 
 
 def compare(base, cand, review=None, require_review=True, env_diff=None):
@@ -300,6 +315,8 @@ def main(argv=None):
     c.add_argument("--review", type=Path, help="看图评审的 JSON（verdict: better/same/worse）")
     c.add_argument("--env", nargs=2, type=Path, metavar=("基线FREEZE", "候选FREEZE"),
                    help="两边渲染时的 pip freeze 输出，差异写进结果的 env_diff")
+    c.add_argument("--deps", type=Path, metavar="DEPS",
+                   help="候选的依赖安装方式记录（locked / drifted），不是 locked 时写进 env_diff")
     c.add_argument("--allow-missing-review", action="store_true",
                    help="成图有变化也不要求看图评审（本地自查、算变化页的草稿用）")
     c.add_argument("--out", type=Path)
@@ -321,6 +338,8 @@ def main(argv=None):
         if a.env:
             texts = [p.read_text(encoding="utf-8") if p.is_file() else "" for p in a.env]
             env_diff = diff_freeze(*texts) if all(texts) else ["缺少一侧的依赖记录，无法确认两边环境一致"]
+        if a.deps:
+            env_diff = (env_diff or []) + deps_note(a.deps.read_text(encoding="utf-8") if a.deps.is_file() else "")
         result = compare(load(a.base), load(a.cand), review, not a.allow_missing_review, env_diff)
         if a.out:
             a.out.parent.mkdir(parents=True, exist_ok=True)

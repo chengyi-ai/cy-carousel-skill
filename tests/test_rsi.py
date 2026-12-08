@@ -80,6 +80,11 @@ class CompareTests(unittest.TestCase):
         diff = SCORE.diff_freeze("Pillow==12.1.0\nnumpy==2.1.0\n", "pillow==12.2.0\nnumpy==2.1.0\njieba==0.42.1\n")
         self.assertEqual(diff, ["jieba：（无） → jieba==0.42.1", "pillow：Pillow==12.1.0 → pillow==12.2.0"])
         self.assertEqual(SCORE.diff_freeze("numpy==2.1.0", "numpy==2.1.0"), [])
+        # 打包工具的版本差异不影响渲染，不报。
+        self.assertEqual(SCORE.diff_freeze("numpy==2.1.0\nsetuptools==80.0\n", "numpy==2.1.0\nwheel==0.45\npip==25.0\n"), [])
+        self.assertEqual(SCORE.deps_note("locked\n"), [])
+        self.assertIn("冲突", SCORE.deps_note("drifted")[0])
+        self.assertIn("缺少", SCORE.deps_note("")[0])
         verdict = SCORE.compare(score(case()), score(case()), env_diff=diff)
         self.assertEqual(verdict["decision"], "propose")
         self.assertEqual(verdict["env_diff"], diff)
