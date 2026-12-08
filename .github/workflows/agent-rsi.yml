@@ -244,16 +244,23 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip setuptools wheel
-          mkdir -p "$RUNNER_TEMP/out"
+          # 依赖记录写在单独的目录，并在运行补丁里的测试之前上传（下一步），补丁代码改不到已上传的记录。
+          mkdir -p "$RUNNER_TEMP/cand-env"
           # 补丁改了 requirements.txt 时可能与锁定版本冲突：退回不加约束安装，并记下依赖环境不同。
           if python -m pip install -r requirements.txt -c "$RUNNER_TEMP/env/constraints.txt"; then
-            echo "locked" > "$RUNNER_TEMP/out/deps.txt"
+            echo "locked" > "$RUNNER_TEMP/cand-env/deps.txt"
           else
             echo "::warning::候选的依赖与锁定版本冲突，改为不加约束安装；成图差异可能来自依赖版本"
             python -m pip install -r requirements.txt
-            echo "drifted" > "$RUNNER_TEMP/out/deps.txt"
+            echo "drifted" > "$RUNNER_TEMP/cand-env/deps.txt"
           fi
-          python -m pip freeze --exclude-editable > "$RUNNER_TEMP/out/pip-freeze.txt"
+          python -m pip freeze --exclude-editable > "$RUNNER_TEMP/cand-env/pip-freeze.txt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rsi-cand-env-${{ github.run_id }}
+          retention-days: 30
+          path: ${{ runner.temp }}/cand-env/
 
       - name: Validate and test candidate
         run: |
@@ -309,16 +316,23 @@ jobs:
           name: rsi-candidate-${{ github.run_id }}
           path: ${{ runner.temp }}/cand
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: rsi-cand-env-${{ github.run_id }}
+          path: ${{ runner.temp }}/cand-env
+
       - id: draft
         name: Score baseline and candidate
         run: |
           python tools/rsi_score.py bench --subject . --out "$RUNNER_TEMP/scores/baseline"
           mkdir -p "$RUNNER_TEMP/scores"
           cp -r "$RUNNER_TEMP/cand/rendered" "$RUNNER_TEMP/scores/candidate"
-          cp "$RUNNER_TEMP/cand/pip-freeze.txt" "$RUNNER_TEMP/scores/pip-freeze-candidate.txt" 2>/dev/null || true
+          cp "$RUNNER_TEMP/cand-env/pip-freeze.txt" "$RUNNER_TEMP/scores/pip-freeze-candidate.txt" 2>/dev/null || true
+          cp "$RUNNER_TEMP/cand-env/deps.txt" "$RUNNER_TEMP/scores/deps-candidate.txt" 2>/dev/null || true
           python tools/rsi_score.py check --rendered "$RUNNER_TEMP/scores/candidate" --out "$RUNNER_TEMP/scores/candidate"
           python tools/rsi_score.py compare "$RUNNER_TEMP/scores/baseline/score.json" "$RUNNER_TEMP/scores/candidate/score.json" \
             --allow-missing-review --env "$RUNNER_TEMP/scores/pip-freeze-judge.txt" "$RUNNER_TEMP/scores/pip-freeze-candidate.txt" \
+            --deps "$RUNNER_TEMP/scores/deps-candidate.txt" \
             --out "$RUNNER_TEMP/scores/verdict-draft.json" || true
           python -c "import json,sys;d=json.load(open(sys.argv[1]));print('pages_changed=' + ('true' if d['changed_pages'] else 'false'))" \
             "$RUNNER_TEMP/scores/verdict-draft.json" >> "$GITHUB_OUTPUT"
@@ -440,6 +454,7 @@ jobs:
           if python "$RUNNER_TEMP/trusted/rsi_score.py" compare "$RUNNER_TEMP/scores/baseline/score.json" \
                "$RUNNER_TEMP/scores/candidate/score.json" --review "$RUNNER_TEMP/review/review.json" \
                --env "$RUNNER_TEMP/scores/pip-freeze-judge.txt" "$RUNNER_TEMP/scores/pip-freeze-candidate.txt" \
+               --deps "$RUNNER_TEMP/scores/deps-candidate.txt" \
                --out .rsi/verdict.json; then
             echo "propose=true" >> "$GITHUB_OUTPUT"
           else
