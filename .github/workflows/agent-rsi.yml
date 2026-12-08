@@ -107,6 +107,8 @@ jobs:
           echo "试做题目：$(cat .rsi/brief.txt)"
 
       - name: Probe (follow SKILL.md)
+        # 试做没做完（比如轮数用尽）本身就是信号：继续打分，把半成品和卡点交给改进 Agent。
+        continue-on-error: true
         uses: anthropics/claude-code-action@v1
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
