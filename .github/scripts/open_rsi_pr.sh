@@ -10,16 +10,18 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 report="${here}/rsi_report.py"
-branch="agent/rsi-$(date -u +%Y%m%d)-${GITHUB_RUN_ID:-local}"
+py="${PYTHON:-python}"
+# 带上 run_attempt：只重跑 gate 时推到新分支，不撞上一次尝试留下的分支。
+branch="agent/rsi-$(date -u +%Y%m%d)-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}"
 title="$(head -n 1 .agent-out/pr-title.txt 2>/dev/null || true)"
 [ -n "$title" ] || title="fix: RSI 自动改进 $(date -u +%Y-%m-%d)"
 tests_ok="${TESTS_OK:-false}"
 [ "$tests_ok" = "true" ] || tests_ok=false
 
 git apply --index "$PATCH"
-python "$report" guard improve
+"$py" "$report" guard improve
 
-python "$report" body --run-url "${RUN_URL:-}" --tests-ok "$tests_ok" > .agent-out/pr-final.md
+"$py" "$report" body --run-url "${RUN_URL:-}" --tests-ok "$tests_ok" > .agent-out/pr-final.md
 if [ "$tests_ok" != "true" ]; then
   {
     echo
@@ -35,7 +37,7 @@ fi
 
 labels="agent-pr,rsi"
 # 与 PR 说明里的高风险提示共用 rsi_report.py 的 HIGH_RISK 规则。
-if python "$report" risky; then labels="${labels},risk:high"; fi
+if "$py" "$report" risky; then labels="${labels},risk:high"; fi
 [ "$tests_ok" = "true" ] || labels="${labels},agent:failed"
 
 git config user.name "github-actions[bot]"

@@ -57,7 +57,15 @@ jobs:
             # 上一轮的 RSI PR 还没处理完就不再开新的，避免改动叠在一起、互相干扰评分。
             open="$(gh pr list --label rsi --state open --json number --jq 'length')"
             if [ "$open" != "0" ]; then
-              echo "::notice::还有 ${open} 个未处理的 RSI PR，本轮跳过。"
+              msg="还有 ${open} 个未处理的 RSI PR（标签 rsi），本轮跳过。先合并或关闭它，再运行。"
+              echo "## RSI 本轮未运行" >> "$GITHUB_STEP_SUMMARY"
+              echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+              if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+                # 手动运行时让人一眼看到没跑成，而不是一个绿勾。
+                echo "::error::$msg"
+                exit 1
+              fi
+              echo "::notice::$msg"
               ready=false
             fi
           fi
@@ -97,6 +105,19 @@ jobs:
           # jieba 只有源码包，新版 Python 上要先升级 setuptools 才装得上。
           python -m pip install --upgrade pip setuptools wheel
           python -m pip install -r requirements.txt
+
+      - name: Lock dependency versions
+        run: |
+          # 基线和候选在不同 runner 上渲染；按同一份版本约束安装，成图差异才只来自代码。
+          # 在任何 Agent 运行之前导出并上传。
+          mkdir -p "$RUNNER_TEMP/env"
+          python -m pip freeze --exclude-editable > "$RUNNER_TEMP/env/constraints.txt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rsi-env-${{ github.run_id }}
+          retention-days: 30
+          path: ${{ runner.temp }}/env/
 
       - name: Score baseline for reference
         run: |
@@ -204,21 +225,35 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip setuptools wheel
-          python -m pip install -r requirements.txt
-
       - uses: actions/download-artifact@v4
         with:
           name: rsi-work-${{ github.run_id }}
           path: ${{ runner.temp }}/work
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rsi-env-${{ github.run_id }}
+          path: ${{ runner.temp }}/env
 
       - name: Build candidate
         run: |
           # 基准与评分脚本保留基线版本（下面从 $RUNNER_TEMP/judge 调用），补丁打在工作区上。
           git worktree add --detach "$RUNNER_TEMP/judge" HEAD
           git apply --index "$RUNNER_TEMP/work/change.patch"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          mkdir -p "$RUNNER_TEMP/out"
+          # 补丁改了 requirements.txt 时可能与锁定版本冲突：退回不加约束安装，并记下依赖环境不同。
+          if python -m pip install -r requirements.txt -c "$RUNNER_TEMP/env/constraints.txt"; then
+            echo "locked" > "$RUNNER_TEMP/out/deps.txt"
+          else
+            echo "::warning::候选的依赖与锁定版本冲突，改为不加约束安装；成图差异可能来自依赖版本"
+            python -m pip install -r requirements.txt
+            echo "drifted" > "$RUNNER_TEMP/out/deps.txt"
+          fi
+          python -m pip freeze --exclude-editable > "$RUNNER_TEMP/out/pip-freeze.txt"
 
       - name: Validate and test candidate
         run: |
@@ -257,10 +292,17 @@ jobs:
         with:
           python-version: "3.13"
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: rsi-env-${{ github.run_id }}
+          path: ${{ runner.temp }}/env
+
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip setuptools wheel
-          python -m pip install -r requirements.txt
+          python -m pip install -r requirements.txt -c "$RUNNER_TEMP/env/constraints.txt"
+          mkdir -p "$RUNNER_TEMP/scores"
+          python -m pip freeze --exclude-editable > "$RUNNER_TEMP/scores/pip-freeze-judge.txt"
 
       - uses: actions/download-artifact@v4
         with:
@@ -273,9 +315,11 @@ jobs:
           python tools/rsi_score.py bench --subject . --out "$RUNNER_TEMP/scores/baseline"
           mkdir -p "$RUNNER_TEMP/scores"
           cp -r "$RUNNER_TEMP/cand/rendered" "$RUNNER_TEMP/scores/candidate"
+          cp "$RUNNER_TEMP/cand/pip-freeze.txt" "$RUNNER_TEMP/scores/pip-freeze-candidate.txt" 2>/dev/null || true
           python tools/rsi_score.py check --rendered "$RUNNER_TEMP/scores/candidate" --out "$RUNNER_TEMP/scores/candidate"
           python tools/rsi_score.py compare "$RUNNER_TEMP/scores/baseline/score.json" "$RUNNER_TEMP/scores/candidate/score.json" \
-            --allow-missing-review --out "$RUNNER_TEMP/scores/verdict-draft.json" || true
+            --allow-missing-review --env "$RUNNER_TEMP/scores/pip-freeze-judge.txt" "$RUNNER_TEMP/scores/pip-freeze-candidate.txt" \
+            --out "$RUNNER_TEMP/scores/verdict-draft.json" || true
           python -c "import json,sys;d=json.load(open(sys.argv[1]));print('pages_changed=' + ('true' if d['changed_pages'] else 'false'))" \
             "$RUNNER_TEMP/scores/verdict-draft.json" >> "$GITHUB_OUTPUT"
 
@@ -394,7 +438,9 @@ jobs:
           cp tools/rsi_score.py "$RUNNER_TEMP/trusted/"
           mkdir -p .rsi
           if python "$RUNNER_TEMP/trusted/rsi_score.py" compare "$RUNNER_TEMP/scores/baseline/score.json" \
-               "$RUNNER_TEMP/scores/candidate/score.json" --review "$RUNNER_TEMP/review/review.json" --out .rsi/verdict.json; then
+               "$RUNNER_TEMP/scores/candidate/score.json" --review "$RUNNER_TEMP/review/review.json" \
+               --env "$RUNNER_TEMP/scores/pip-freeze-judge.txt" "$RUNNER_TEMP/scores/pip-freeze-candidate.txt" \
+               --out .rsi/verdict.json; then
             echo "propose=true" >> "$GITHUB_OUTPUT"
           else
             echo "propose=false" >> "$GITHUB_OUTPUT"

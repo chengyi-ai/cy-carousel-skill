@@ -190,7 +190,25 @@ def probe(subject, note, out):
 VERDICTS = ("better", "same", "worse")
 
 
-def compare(base, cand, review=None, require_review=True):
+def parse_freeze(text):
+    """pip freeze 输出 → {包名小写: 版本行}。"""
+    pkgs = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name = line.split("==")[0].split(" @ ")[0].strip().lower().replace("_", "-")
+        pkgs[name] = line
+    return pkgs
+
+
+def diff_freeze(base_text, cand_text):
+    """两边依赖版本的差异，列成「包：基线 → 候选」。只当说明，不作为判定依据。"""
+    a, b = parse_freeze(base_text), parse_freeze(cand_text)
+    return [f"{name}：{a.get(name, '（无）')} → {b.get(name, '（无）')}" for name in sorted(set(a) | set(b)) if a.get(name) != b.get(name)]
+
+
+def compare(base, cand, review=None, require_review=True, env_diff=None):
     """改动前后对比。regressions 非空就不提 PR；improvements 写进 PR 说明。
     成图有变化时必须有合法的看图评审（fail-closed）；require_review=False 只用于本地或算变化页的草稿。"""
     regressions, improvements = [], []
@@ -245,6 +263,8 @@ def compare(base, cand, review=None, require_review=True):
         "regressions": regressions,
         "improvements": improvements,
         "changed_pages": changed,
+        # 基线与候选渲染时的依赖版本差异：非空时成图变化可能来自环境而不是代码。
+        "env_diff": list(env_diff or []),
         "visual_review": review,
         "baseline": b,
         "candidate": c,
@@ -278,6 +298,8 @@ def main(argv=None):
     c.add_argument("base", type=Path)
     c.add_argument("cand", type=Path)
     c.add_argument("--review", type=Path, help="看图评审的 JSON（verdict: better/same/worse）")
+    c.add_argument("--env", nargs=2, type=Path, metavar=("基线FREEZE", "候选FREEZE"),
+                   help="两边渲染时的 pip freeze 输出，差异写进结果的 env_diff")
     c.add_argument("--allow-missing-review", action="store_true",
                    help="成图有变化也不要求看图评审（本地自查、算变化页的草稿用）")
     c.add_argument("--out", type=Path)
@@ -295,7 +317,11 @@ def main(argv=None):
             review = load(a.review) if a.review and a.review.is_file() else None
         except ValueError:
             review = None
-        result = compare(load(a.base), load(a.cand), review, not a.allow_missing_review)
+        env_diff = None
+        if a.env:
+            texts = [p.read_text(encoding="utf-8") if p.is_file() else "" for p in a.env]
+            env_diff = diff_freeze(*texts) if all(texts) else ["缺少一侧的依赖记录，无法确认两边环境一致"]
+        result = compare(load(a.base), load(a.cand), review, not a.allow_missing_review, env_diff)
         if a.out:
             a.out.parent.mkdir(parents=True, exist_ok=True)
             a.out.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")

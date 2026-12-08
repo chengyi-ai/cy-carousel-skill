@@ -2,6 +2,10 @@
 
 import importlib.util
 import json
+import os
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -72,6 +76,16 @@ class CompareTests(unittest.TestCase):
         cand = score(case(hashes={"p01.png": "a"}))
         self.assertEqual(SCORE.compare(base, cand, require_review=False)["changed_pages"], ["c/p02.png"])
 
+    def test_env_diff_is_reported_but_not_a_regression(self):
+        diff = SCORE.diff_freeze("Pillow==12.1.0\nnumpy==2.1.0\n", "pillow==12.2.0\nnumpy==2.1.0\njieba==0.42.1\n")
+        self.assertEqual(diff, ["jieba：（无） → jieba==0.42.1", "pillow：Pillow==12.1.0 → pillow==12.2.0"])
+        self.assertEqual(SCORE.diff_freeze("numpy==2.1.0", "numpy==2.1.0"), [])
+        verdict = SCORE.compare(score(case()), score(case()), env_diff=diff)
+        self.assertEqual(verdict["decision"], "propose")
+        self.assertEqual(verdict["env_diff"], diff)
+        body = REPORT.render_body("x", verdict, None, [], True, "", "01.md")
+        self.assertIn("依赖版本不同", body)
+
     def test_crash_is_a_regression(self):
         verdict = SCORE.compare(score(case()), score(SCORE.case_result("c", crashed="渲染失败")))
         self.assertEqual(verdict["decision"], "reject")
@@ -117,7 +131,8 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(REPORT.guard("improve", REPORT.parse_porcelain_z("R  scripts/x.py\0bench/x.py\0")), ["bench/x.py"])
 
     def test_high_risk_covers_check_rules_and_requirements(self):
-        for path in ("scripts/check_all.py", "scripts/layouts_v2.py", "scripts/验证留白.py", "requirements.txt"):
+        for path in ("scripts/check_all.py", "scripts/layouts_v2.py", "scripts/验证留白.py", "requirements.txt",
+                     "tools/validate_repo.py"):
             self.assertTrue(REPORT.HIGH_RISK.match(path), path)
         self.assertFalse(REPORT.HIGH_RISK.match("scripts/对照.py"))
 
@@ -155,6 +170,73 @@ class SplitScoringTest(unittest.TestCase):
             shutil.rmtree(tmp / "moved" / name)
             three = SCORE.check_all_rendered(tmp / "moved", tmp / "scored3", [name])
             self.assertEqual(three["summary"]["crashed"], 1)
+
+
+    def test_report_pointing_elsewhere_is_scored_from_pages(self):
+        """渲染报告是选手写的：把成图路径指到别处（不存在的文件、别的图）也不算数，仍按交来的 pages/ 打分。"""
+        name = "02-字体与图层小样"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            SCORE.render_all(ROOT, tmp / "r", [name])
+            honest = SCORE.check_all_rendered(tmp / "r", tmp / "s1", [name])
+            report = tmp / "r" / name / "pages/render-report.json"
+            records = json.loads(report.read_text(encoding="utf-8"))
+            for r in records:
+                r["output_file"] = str(tmp / "不存在" / "p99.png")
+            report.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
+            forged = SCORE.check_all_rendered(tmp / "r", tmp / "s2", [name])
+            self.assertEqual(forged["cases"][0]["errors"], honest["cases"][0]["errors"])
+            self.assertFalse(any("缺成图" in e for e in forged["cases"][0]["errors"]))
+            # 交来的成图真的缺了，裁判要报出来。
+            (tmp / "r" / name / "pages/p02.png").unlink()
+            missing = SCORE.check_all_rendered(tmp / "r", tmp / "s3", [name])
+            self.assertTrue(any("P02缺成图" in e for e in missing["cases"][0]["errors"]))
+
+
+@unittest.skipUnless(os.name == "posix" and shutil.which("bash") and shutil.which("git"), "需要 bash 和 git")
+class OpenPrScriptTest(unittest.TestCase):
+    """open_rsi_pr.sh 带着写权限令牌运行：补丁打不上或越界时必须在推送、建 PR 之前停下。"""
+
+    def run_script(self, patch_text):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            repo, trusted, bin_dir = tmp / "repo", tmp / "trusted", tmp / "bin"
+            for d in (repo, trusted, bin_dir):
+                d.mkdir()
+            for name in ("open_rsi_pr.sh", "rsi_report.py"):
+                shutil.copy(ROOT / ".github/scripts" / name, trusted / name)
+            # 假的 gh：被调用就留下记号，用来断言脚本没走到建 PR。
+            gh = bin_dir / "gh"
+            gh.write_text("#!/bin/sh\necho called >> \"$GH_LOG\"\n", encoding="utf-8")
+            gh.chmod(0o755)
+            git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+            subprocess.run(git[:3] + ["init", "-q"], check=True)
+            (repo / "SKILL.md").write_text("原文\n", encoding="utf-8")
+            subprocess.run(git + ["add", "-A"], check=True)
+            subprocess.run(git + ["commit", "-qm", "init"], check=True)
+            patch = tmp / "change.patch"
+            patch.write_text(patch_text, encoding="utf-8")
+            env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "GH_LOG": str(tmp / "gh.log"),
+                   "PATCH": str(patch), "TESTS_OK": "true", "PUSH_TOKEN": "x", "GITHUB_REPOSITORY": "o/r",
+                   "PYTHON": sys.executable}
+            proc = subprocess.run(["bash", str(trusted / "open_rsi_pr.sh")], cwd=repo, env=env, capture_output=True, text=True)
+            branches = subprocess.run(git[:3] + ["branch", "--list", "agent/*"], capture_output=True, text=True).stdout
+            return proc, (tmp / "gh.log").exists(), branches.strip()
+
+    def test_bad_patch_stops_before_push(self):
+        proc, gh_called, branches = self.run_script("这不是补丁\n")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse(gh_called)
+        self.assertEqual(branches, "")
+
+    def test_forbidden_path_stops_before_push(self):
+        patch = ("diff --git a/bench/x.py b/bench/x.py\nnew file mode 100644\n--- /dev/null\n+++ b/bench/x.py\n"
+                 "@@ -0,0 +1 @@\n+print(1)\n")
+        proc, gh_called, branches = self.run_script(patch)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("bench/x.py", proc.stderr)
+        self.assertFalse(gh_called)
+        self.assertEqual(branches, "")
 
 
 class BenchSmokeTest(unittest.TestCase):
