@@ -145,6 +145,10 @@ def compare(base, cand, review=None, require_review=True):
     regressions, improvements = [], []
     b, c = base["summary"], cand["summary"]
     base_cases = {x["case"]: x for x in base["cases"]}
+    cand_cases = {x["case"]: x for x in cand["cases"]}
+    missing = sorted(set(base_cases) - set(cand_cases))
+    if missing:
+        regressions.append(f"候选结果缺少基准用例 {missing}")
     for case in cand["cases"]:
         old = base_cases.get(case["case"])
         if old is None:
@@ -158,21 +162,25 @@ def compare(base, cand, review=None, require_review=True):
         fixed = [e for e in old["errors"] if e not in case["errors"]]
         if fixed and not case["crashed"]:
             improvements.append(f"{name}：消除错误 {fixed}")
-    for key, label in (("visual_blockers", "严格视觉阻断"), ("advisories", "建议项")):
-        if c[key] > b[key]:
-            regressions.append(f"{label}从 {b[key]} 增加到 {c[key]}")
-        elif c[key] < b[key]:
-            improvements.append(f"{label}从 {b[key]} 减少到 {c[key]}")
+        # 按用例比较数量：一个用例变好不能抵消另一个用例变差。崩了的用例没有检查结果，不算「减少」。
+        if case["crashed"]:
+            continue
+        for key, label in (("visual_blockers", "严格视觉阻断"), ("advisories", "建议项")):
+            n0, n1 = len(old[key]), len(case[key])
+            if n1 > n0:
+                regressions.append(f"{name}：{label}从 {n0} 增加到 {n1}")
+            elif n1 < n0:
+                improvements.append(f"{name}：{label}从 {n0} 减少到 {n1}")
     if c["render_seconds"] > b["render_seconds"] * SLOWDOWN + 2:
         regressions.append(f"渲染变慢：{b['render_seconds']}s → {c['render_seconds']}s")
     elif b["render_seconds"] and c["render_seconds"] < b["render_seconds"] * 0.85:
         improvements.append(f"渲染变快：{b['render_seconds']}s → {c['render_seconds']}s")
-    changed = sorted(
-        f"{case['case']}/{page}"
-        for case in cand["cases"]
-        for page, digest in case["page_hashes"].items()
-        if base_cases.get(case["case"], {}).get("page_hashes", {}).get(page) != digest
-    )
+    changed = sorted({
+        f"{name}/{page}"
+        for name in set(base_cases) | set(cand_cases)
+        for page in set(base_cases.get(name, {}).get("page_hashes", {})) | set(cand_cases.get(name, {}).get("page_hashes", {}))
+        if base_cases.get(name, {}).get("page_hashes", {}).get(page) != cand_cases.get(name, {}).get("page_hashes", {}).get(page)
+    })   # 新增、改变、消失的页都算变化
     verdict = review.get("verdict") if isinstance(review, dict) else None
     if changed and require_review and verdict not in VERDICTS:
         regressions.append("成图有变化，但没有有效的看图评审结果（缺 review.json 或 verdict 不是 better/same/worse）")

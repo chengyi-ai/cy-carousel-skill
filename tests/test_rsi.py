@@ -54,6 +54,24 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(verdict["decision"], "reject")
         self.assertEqual(len(verdict["regressions"]), 2)
 
+    def test_cases_are_compared_one_by_one(self):
+        base = score(case("a", advisories=["x", "y"]), case("b", advisories=["x"]))
+        cand = score(case("a", advisories=["x"]), case("b", advisories=["x", "z"]))
+        verdict = SCORE.compare(base, cand)
+        self.assertEqual(verdict["decision"], "reject")
+        self.assertTrue(any(x.startswith("b：建议项从 1 增加到 2") for x in verdict["regressions"]))
+        self.assertTrue(any(x.startswith("a：建议项从 2 减少到 1") for x in verdict["improvements"]))
+
+    def test_missing_case_is_a_regression(self):
+        verdict = SCORE.compare(score(case("a"), case("b")), score(case("a")))
+        self.assertEqual(verdict["decision"], "reject")
+        self.assertTrue(any("缺少基准用例" in x and "b" in x for x in verdict["regressions"]))
+
+    def test_removed_page_counts_as_changed(self):
+        base = score(case(hashes={"p01.png": "a", "p02.png": "b"}))
+        cand = score(case(hashes={"p01.png": "a"}))
+        self.assertEqual(SCORE.compare(base, cand, require_review=False)["changed_pages"], ["c/p02.png"])
+
     def test_crash_is_a_regression(self):
         verdict = SCORE.compare(score(case()), score(SCORE.case_result("c", crashed="渲染失败")))
         self.assertEqual(verdict["decision"], "reject")
