@@ -61,12 +61,23 @@ RSI（Recursive Self-Improvement，递归自我改进）是在 [Agent 驱动的�
 
 如果改进 Agent 能改评分标准，最省事的「改进」就是放宽标准。所以：
 
-- 运行 Agent 的 job 和打分、判定的 job 分开（`improve`、`review` 运行 Agent；`judge`、`gate` 不运行）。`judge` 和 `gate` 在全新的 runner 上检出基线提交当裁判，只从 `improve` 拿走改动补丁 `change.patch`、从 `review` 拿走 `review.json`。Agent 在自己工作区里改裁判文件、改基线分数，都带不到打分的 job 里；想影响分数只能写进补丁，也就一定出现在 PR 的 diff 里，由维护者审查。
-- 基准用例、素材生成、`check_all.py` 和 `rsi_score.py` 都取裁判这边的；补丁打在另一份副本上，只提供 `scripts/` 里的手排和渲染代码。
+工作流分成几个 job，每个 job 都在全新的 runner 上运行，只通过产物交接：
+
+| job | 运行什么 | 权限 | 交出什么 |
+|---|---|---|---|
+| `improve` | 试做 Agent、改进 Agent | 只读 + Agent 凭据 | 补丁 `change.patch`、说明、试做成品 |
+| `candidate` | 打上补丁，跑校验和测试，用候选代码渲染基准用例 | 只读，**没有任何密钥** | 成图、页面脚本、渲染报告、测试结果 |
+| `judge` | 基线代码渲染并打分基线；裁判的 `check_all` 读候选产物打分 | 只读，**不运行候选代码** | 前后两份 `score.json` |
+| `review` | 看图评审 Agent | 只读 + Agent 凭据 | `review.json` |
+| `gate` | 用基线版本的脚本判定；通过才打补丁、提交、开 PR | 写权限令牌，**不运行候选代码** | PR |
+
+- Agent 或候选代码在自己 job 里改裁判文件、改分数，都带不到下一个 job；想影响结果只能写进补丁，也就一定出现在 PR 的 diff 里，由维护者审查。
+- 候选代码只在没有密钥、只读权限的 `candidate` job 里运行，拿不到推送或建 PR 用的令牌。`gate` 的判定、边界检查和建 PR 脚本，都是打补丁前复制出来的基线版本。
+- 候选交来的渲染报告只当数据：裁判把其中的成图路径一律改指交来的 `pages/pNN.png`，少交的用例记为崩溃。
 - 改进 Agent 不能修改 `bench/`、`tools/rsi_score.py`、`tests/test_rsi.py`、`.github/`、`LICENSE`、`assets/fonts/`，改了整轮作废。
-- 改到 `check_all.py`、`render.py`、`build.py`、`手排.py` 的 PR 自动加 `risk:high`，并提示审查者对照前后样张。即使本轮评分不受影响，合并后它会成为下一轮的裁判，所以必须人工把关。
+- 改到 `check_all.py` 及其调用的检查规则库、`render.py`、`build.py`、`layouts_v2.py`、`手排.py` 或 `requirements.txt` 的 PR 自动加 `risk:high`，并提示审查者对照前后样张。即使本轮评分不受影响，合并后它会成为下一轮的裁判，所以必须人工把关。
 - 试做 Agent 只能写被忽略的 `.rsi/` 目录，碰了仓库文件即中止；看图评审 Agent 所在 job 只交出 `review.json`，别的改动不会被用到。
-- 剩下的风险是补丁里的代码在打分时做手脚（例如渲染时改写检查结果）。这类改动一定出现在 PR 的 diff 里，审查时要留意。
+- 剩下的风险是补丁里的代码伪造自己的产物：例如渲染报告里的数据造假，或者让测试结果文件写成通过。这类改动一定出现在 PR 的 diff 里，审查时要留意。PR 打开后 `validate.yml` 还会独立再跑一遍测试。
 
 ## 防止原地打转
 

@@ -5,7 +5,9 @@
 红线检查 scripts/check_all.py 都取裁判这边的；被评的「选手」（--subject）只提供 scripts/ 里的
 手排和渲染代码。这样 Agent 改了 check_all.py 或基准，也改变不了本轮的分数。
 
-    python tools/rsi_score.py bench   --subject . --out .rsi/baseline
+    python tools/rsi_score.py bench   --subject . --out .rsi/baseline        # 本地：渲染 + 打分一步完成
+    python tools/rsi_score.py render  --subject 候选副本 --out .rsi/rendered   # 工作流：选手只渲染（无密钥的 job）
+    python tools/rsi_score.py check   --rendered .rsi/rendered --out .rsi/candidate   # 裁判只读产物打分
     python tools/rsi_score.py probe   --subject . --note .rsi/probe --out .rsi/probe-score.json
     python tools/rsi_score.py compare .rsi/baseline/score.json .rsi/candidate/score.json --review .rsi/review.json --out .rsi/verdict.json
 
@@ -37,11 +39,21 @@ def page_hashes(pages_dir):
     return {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(Path(pages_dir).glob("p*.png"))}
 
 
-def check(note, pages, subject):
-    """裁判的 check_all（严格视觉开）；返回解析后的 JSON。"""
+def check(note, pages):
+    """裁判的 check_all（严格视觉开）；返回解析后的 JSON。
+    渲染报告是选手写的数据：成图路径一律改指本目录的 pages/pNN.png，选手指到别处的图不算数，
+    渲染和打分在不同机器上路径不同也没关系。"""
     out = note / "check.json"
+    report = note / "check-report.json"
+    try:
+        records = json.loads((pages / "render-report.json").read_text(encoding="utf-8"))
+        for n, r in enumerate(records, 1):
+            r["output_file"] = str(pages / f"p{int(r.get('page', n)):02d}.png")
+        report.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        return {"passed": False, "errors": [f"渲染报告无法读取：{exc}"], "advisories": [], "visual_blockers": []}
     run([sys.executable, str(JUDGE / "scripts/check_all.py"), str(note / "页面脚本.json"), "--pages", str(pages),
-         "--assets-root", str(note), "--strict-visual", "--out", str(out)])
+         "--report", str(report), "--assets-root", str(note), "--strict-visual", "--out", str(out)])
     if not out.is_file():
         return {"passed": False, "errors": ["check_all 没有产出结果"], "advisories": [], "visual_blockers": []}
     return json.loads(out.read_text(encoding="utf-8"))
@@ -74,23 +86,45 @@ def case_result(name, crashed=None, chk=None, seconds=None, hashes=None):
     }
 
 
-def run_case(case_dir, subject, out):
-    """一个基准用例：生成素材 → 选手手排 → 选手渲染 → 裁判检查。"""
+def render_case(case_dir, subject, out):
+    """选手这一半：生成素材 → 选手手排 → 选手渲染。结果写进 笔记目录/render-meta.json，不做任何检查。
+    RSI 工作流里这一步在没有密钥、只读权限的 job 里跑，产物再交给裁判。"""
     name = case_dir.name
     note = out / name
     note.mkdir(parents=True, exist_ok=True)
+    meta = {"case": name, "crashed": None, "render_seconds": None}
     code, log = run([sys.executable, str(BENCH / "make_assets.py"), str(note)])
     if code:
-        return case_result(name, crashed="素材生成失败：" + log)
-    env = {"RSI_NOTE": str(note), "PYTHONPATH": str(subject / "scripts")}
-    code, log = run([sys.executable, str(case_dir / "制作.py")], env=env, cwd=note)
-    if code:
-        return case_result(name, crashed="手排失败：" + log)
-    pages, seconds, code, log = render(note, subject)
-    if code:
-        return case_result(name, crashed="渲染失败：" + log)
-    preview(pages, out / f"{name}-预览.jpg", subject)
-    return case_result(name, chk=check(note, pages, subject), seconds=seconds, hashes=page_hashes(pages))
+        meta["crashed"] = "素材生成失败：" + log
+    else:
+        env = {"RSI_NOTE": str(note), "PYTHONPATH": str(subject / "scripts")}
+        code, log = run([sys.executable, str(case_dir / "制作.py")], env=env, cwd=note)
+        if code:
+            meta["crashed"] = "手排失败：" + log
+        else:
+            _, seconds, code, log = render(note, subject)
+            meta["render_seconds"] = seconds
+            if code:
+                meta["crashed"] = "渲染失败：" + log
+    (note / "render-meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    return meta
+
+
+def check_case(note, out):
+    """裁判这一半：只读选手的产物（页面脚本、成图、渲染报告），用裁判自己的 check_all 打分，不运行选手的代码。"""
+    note = Path(note)
+    name = note.name
+    try:
+        meta = json.loads((note / "render-meta.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return case_result(name, crashed="缺少渲染结果 render-meta.json")
+    if meta.get("crashed"):
+        return case_result(name, crashed=str(meta["crashed"]))
+    pages = note / "pages"
+    seconds = meta.get("render_seconds")
+    preview(pages, out / f"{name}-预览.jpg", JUDGE)
+    return case_result(name, chk=check(note, pages), seconds=seconds if isinstance(seconds, (int, float)) else None,
+                       hashes=page_hashes(pages))
 
 
 def summarize(cases):
@@ -104,15 +138,32 @@ def summarize(cases):
     }
 
 
-def bench(subject, out, only=None):
+def bench_cases(only=None):
+    return [d for d in sorted((BENCH / "cases").iterdir()) if d.is_dir() and (not only or d.name in only)]
+
+
+def render_all(subject, out, only=None):
     subject = Path(subject).resolve()
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    cases = [d for d in sorted((BENCH / "cases").iterdir()) if d.is_dir() and (not only or d.name in only)]
-    results = [run_case(d, subject, out) for d in cases]
-    score = {"kind": "bench", "subject": str(subject), "judge": str(JUDGE), "summary": summarize(results), "cases": results}
+    return [render_case(d, subject, out) for d in bench_cases(only)]
+
+
+def check_all_rendered(rendered, out=None, only=None):
+    """按裁判的基准用例清单逐个打分：选手少交一个用例，就记为该用例崩溃。"""
+    rendered = Path(rendered).resolve()
+    out = Path(out).resolve() if out else rendered
+    out.mkdir(parents=True, exist_ok=True)
+    results = [check_case(rendered / d.name, out) for d in bench_cases(only)]
+    score = {"kind": "bench", "judge": str(JUDGE), "summary": summarize(results), "cases": results}
     (out / "score.json").write_text(json.dumps(score, ensure_ascii=False, indent=2), encoding="utf-8")
     return score
+
+
+def bench(subject, out, only=None):
+    """本地一步跑完：选手渲染 + 裁判打分。"""
+    render_all(subject, out, only)
+    return check_all_rendered(out, out, only)
 
 
 def probe(subject, note, out):
@@ -127,8 +178,8 @@ def probe(subject, note, out):
         if code:
             result = case_result("probe", crashed="渲染失败：" + log)
         else:
-            preview(pages, note / "全套预览.jpg", subject)
-            result = case_result("probe", chk=check(note, pages, subject), seconds=seconds, hashes=page_hashes(pages))
+            preview(pages, note / "全套预览.jpg", JUDGE)
+            result = case_result("probe", chk=check(note, pages), seconds=seconds, hashes=page_hashes(pages))
     result["missing_files"] = missing
     blob = {"kind": "probe", "summary": {**summarize([result]), "missing_files": len(missing)}, "cases": [result]}
     Path(out).parent.mkdir(parents=True, exist_ok=True)
@@ -207,10 +258,18 @@ def load(path):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    b = sub.add_parser("bench", help="跑全部基准用例")
+    b = sub.add_parser("bench", help="跑全部基准用例（渲染 + 打分）")
     b.add_argument("--subject", type=Path, default=JUDGE)
     b.add_argument("--out", type=Path, required=True)
     b.add_argument("--case", action="append", help="只跑指定用例（目录名），可重复")
+    r = sub.add_parser("render", help="只用选手代码渲染基准用例，不打分")
+    r.add_argument("--subject", type=Path, required=True)
+    r.add_argument("--out", type=Path, required=True)
+    r.add_argument("--case", action="append")
+    k = sub.add_parser("check", help="裁判给 render 的产物打分，不运行选手代码")
+    k.add_argument("--rendered", type=Path, required=True)
+    k.add_argument("--out", type=Path)
+    k.add_argument("--case", action="append")
     p = sub.add_parser("probe", help="给 Agent 试做的笔记打分")
     p.add_argument("--subject", type=Path, default=JUDGE)
     p.add_argument("--note", type=Path, required=True)
@@ -225,6 +284,10 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.cmd == "bench":
         result = bench(a.subject, a.out, a.case)["summary"]
+    elif a.cmd == "render":
+        result = render_all(a.subject, a.out, a.case)
+    elif a.cmd == "check":
+        result = check_all_rendered(a.rendered, a.out, a.case)["summary"]
     elif a.cmd == "probe":
         result = probe(a.subject, a.note, a.out)["summary"]
     else:

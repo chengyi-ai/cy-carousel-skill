@@ -3,9 +3,13 @@ name: Agent RSI
 # 递归自我改进：试做 → 找卡点 → 改 Skill → 裁判重新打分 → 看图评审 → 没有退步才提 PR。
 # 说明见 docs/rsi-workflow.md。合并永远由维护者决定。
 #
-# 隔离：运行 Agent 的 job（improve、review）与打分、判定的 job（judge、gate）分开。后两者在全新的
-# runner 上检出基线提交，只从前面的 job 拿走改动补丁（change.patch）和评审结论（review.json），
-# Agent 在自己工作区里对裁判、基线分数做的任何改动都带不过来；想影响分数只能写进补丁，也就会出现在 PR 的 diff 里。
+# 隔离（每个 job 都是全新的 runner）：
+#   improve   运行试做、改进 Agent，只交出补丁 change.patch 和说明。
+#   candidate 没有密钥、只读权限：打上补丁，跑校验和测试，用候选代码渲染基准用例，只交出成图和 JSON。
+#   judge     不运行任何候选代码：基线代码渲染基线；裁判的 check_all 读候选产物打分。
+#   review    看图评审 Agent，只交出 review.json。
+#   gate      不运行任何候选代码：用基线代码判定，通过才打补丁、提交、开 PR；写权限令牌只在这里。
+# Agent 和候选代码在自己 job 里对裁判、分数做的手脚都带不过来；想影响结果只能写进补丁，也就会出现在 PR 的 diff 里。
 on:
   schedule:
     - cron: "17 19 * * 0"   # 每周一 03:17（北京时间）
@@ -182,14 +186,14 @@ jobs:
           retention-days: 30
           path: ${{ runner.temp }}/rsi-work/
 
-  # ③ 打分：全新 runner、全新检出的基线提交当裁判，只把补丁打到另一份副本上当选手。不运行 Agent。
-  judge:
+  # ③ 候选：没有密钥、只读权限。补丁里的代码（测试、渲染）只在这里运行。
+  candidate:
     needs: improve
     if: needs.improve.outputs.changed == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    outputs:
-      pages_changed: ${{ steps.draft.outputs.pages_changed }}
+    timeout-minutes: 40
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -212,16 +216,64 @@ jobs:
 
       - name: Build candidate
         run: |
-          git worktree add --detach "$RUNNER_TEMP/cand" HEAD
-          cd "$RUNNER_TEMP/cand"
+          # 基准与评分脚本保留基线版本（下面从 $RUNNER_TEMP/judge 调用），补丁打在工作区上。
+          git worktree add --detach "$RUNNER_TEMP/judge" HEAD
           git apply --index "$RUNNER_TEMP/work/change.patch"
-          python "$GITHUB_WORKSPACE/.github/scripts/rsi_report.py" guard improve
+
+      - name: Validate and test candidate
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          ok=true
+          python tools/validate_repo.py > "$RUNNER_TEMP/out/test.log" 2>&1 || ok=false
+          python -m unittest discover -s tests >> "$RUNNER_TEMP/out/test.log" 2>&1 || ok=false
+          echo "$ok" > "$RUNNER_TEMP/out/tests-ok.txt"
+          tail -n 40 "$RUNNER_TEMP/out/test.log"
+
+      - name: Render benchmark with candidate code
+        run: python "$RUNNER_TEMP/judge/tools/rsi_score.py" render --subject . --out "$RUNNER_TEMP/out/rendered"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rsi-candidate-${{ github.run_id }}
+          retention-days: 30
+          path: ${{ runner.temp }}/out/
+
+  # ④ 裁判：不运行任何候选代码。基线用基线代码渲染并打分；候选只读它交来的产物打分。
+  judge:
+    needs: [improve, candidate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      pages_changed: ${{ steps.draft.outputs.pages_changed }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.improve.outputs.base_sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install -r requirements.txt
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rsi-candidate-${{ github.run_id }}
+          path: ${{ runner.temp }}/cand
 
       - id: draft
         name: Score baseline and candidate
         run: |
           python tools/rsi_score.py bench --subject . --out "$RUNNER_TEMP/scores/baseline"
-          python tools/rsi_score.py bench --subject "$RUNNER_TEMP/cand" --out "$RUNNER_TEMP/scores/candidate"
+          mkdir -p "$RUNNER_TEMP/scores"
+          cp -r "$RUNNER_TEMP/cand/rendered" "$RUNNER_TEMP/scores/candidate"
+          python tools/rsi_score.py check --rendered "$RUNNER_TEMP/scores/candidate" --out "$RUNNER_TEMP/scores/candidate"
           python tools/rsi_score.py compare "$RUNNER_TEMP/scores/baseline/score.json" "$RUNNER_TEMP/scores/candidate/score.json" \
             --allow-missing-review --out "$RUNNER_TEMP/scores/verdict-draft.json" || true
           python -c "import json,sys;d=json.load(open(sys.argv[1]));print('pages_changed=' + ('true' if d['changed_pages'] else 'false'))" \
@@ -233,7 +285,7 @@ jobs:
           retention-days: 30
           path: ${{ runner.temp }}/scores/
 
-  # ④ 看图评审：成图有变化时运行。这个 job 只交出 review.json。
+  # ⑤ 看图评审：成图有变化时运行。这个 job 只交出 review.json。
   review:
     needs: [improve, judge]
     if: needs.judge.outputs.pages_changed == 'true'
@@ -281,14 +333,14 @@ jobs:
           path: .rsi/review.json
           if-no-files-found: ignore
 
-  # ⑤ 判定 + 提 PR：全新 runner，判定代码来自基线提交；成图有变化却没有有效评审时判拒绝。
+  # ⑥ 判定 + 提 PR：不运行任何候选代码。判定、边界检查和建 PR 脚本都用打补丁前复制出来的基线版本。
   gate:
-    needs: [improve, judge, review]
+    needs: [improve, candidate, judge, review]
     if: >-
       always() && needs.judge.result == 'success' &&
       (needs.review.result == 'success' || needs.review.result == 'skipped' || needs.review.result == 'failure')
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     permissions:
       contents: write
       pull-requests: write
@@ -305,11 +357,6 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip setuptools wheel
-          python -m pip install -r requirements.txt
-
       - uses: actions/download-artifact@v4
         with:
           name: rsi-work-${{ github.run_id }}
@@ -321,6 +368,11 @@ jobs:
           path: ${{ runner.temp }}/scores
 
       - uses: actions/download-artifact@v4
+        with:
+          name: rsi-candidate-${{ github.run_id }}
+          path: ${{ runner.temp }}/cand
+
+      - uses: actions/download-artifact@v4
         # 评审没运行或没写出结果时没有这个产物；compare 会在成图有变化时据此拒绝。
         continue-on-error: true
         with:
@@ -330,17 +382,19 @@ jobs:
       - id: gate
         name: Gate
         run: |
-          # 判定用的 rsi_score.py 来自本 job 检出的基线提交，在打补丁之前运行。
+          # compare 只读 JSON，不导入候选代码（候选产物里没有 Python）。
+          cp -r .github/scripts "$RUNNER_TEMP/trusted"
+          cp tools/rsi_score.py "$RUNNER_TEMP/trusted/"
           mkdir -p .rsi
-          if python tools/rsi_score.py compare "$RUNNER_TEMP/scores/baseline/score.json" "$RUNNER_TEMP/scores/candidate/score.json" \
-               --review "$RUNNER_TEMP/review/review.json" --out .rsi/verdict.json; then
+          if python "$RUNNER_TEMP/trusted/rsi_score.py" compare "$RUNNER_TEMP/scores/baseline/score.json" \
+               "$RUNNER_TEMP/scores/candidate/score.json" --review "$RUNNER_TEMP/review/review.json" --out .rsi/verdict.json; then
             echo "propose=true" >> "$GITHUB_OUTPUT"
           else
             echo "propose=false" >> "$GITHUB_OUTPUT"
           fi
           cp "$RUNNER_TEMP/work/brief.txt" "$RUNNER_TEMP/work/probe-score.json" .rsi/ 2>/dev/null || true
           cp -r "$RUNNER_TEMP/work/agent-out" .agent-out
-          git apply --index "$RUNNER_TEMP/work/change.patch"
+          cp "$RUNNER_TEMP/cand/test.log" .agent-out/test.log 2>/dev/null || true
 
       - id: pr
         name: Open PR
@@ -351,10 +405,13 @@ jobs:
           PUSH_TOKEN: ${{ secrets.AGENT_GITHUB_TOKEN || github.token }}
           USING_FALLBACK_TOKEN: ${{ secrets.AGENT_GITHUB_TOKEN == '' }}
           BASE_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
-        run: .github/scripts/open_rsi_pr.sh
+        run: |
+          # 测试结果来自没有密钥的 candidate job；这里只打补丁、提交、推送，不执行补丁里的任何代码。
+          TESTS_OK="$(cat "$RUNNER_TEMP/cand/tests-ok.txt" 2>/dev/null || echo false)" \
+          PATCH="$RUNNER_TEMP/work/change.patch" bash "$RUNNER_TEMP/trusted/open_rsi_pr.sh"
 
       - name: Summary
         if: always()
         env:
           PR_URL: ${{ steps.pr.outputs.pr_url }}
-        run: python .github/scripts/rsi_report.py summary --pr-url "$PR_URL" >> "$GITHUB_STEP_SUMMARY" || true
+        run: python "$RUNNER_TEMP/trusted/rsi_report.py" summary --pr-url "$PR_URL" >> "$GITHUB_STEP_SUMMARY" || true

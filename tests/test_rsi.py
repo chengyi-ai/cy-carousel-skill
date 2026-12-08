@@ -111,6 +111,16 @@ class GuardTests(unittest.TestCase):
                  "tests/test_rsi.py", ".github/workflows/agent-rsi.yml", "assets/fonts/x.ttf", "LICENSE"]
         self.assertEqual(REPORT.guard("improve", files), files[3:])
 
+    def test_porcelain_z_keeps_spaces_and_rename_sources(self):
+        out = "M  docs/a b.md\0R  bench/new.py\0scripts/old.py\0?? 中文 路径.txt\0"
+        self.assertEqual(REPORT.parse_porcelain_z(out), ["docs/a b.md", "bench/new.py", "scripts/old.py", "中文 路径.txt"])
+        self.assertEqual(REPORT.guard("improve", REPORT.parse_porcelain_z("R  scripts/x.py\0bench/x.py\0")), ["bench/x.py"])
+
+    def test_high_risk_covers_check_rules_and_requirements(self):
+        for path in ("scripts/check_all.py", "scripts/layouts_v2.py", "scripts/验证留白.py", "requirements.txt"):
+            self.assertTrue(REPORT.HIGH_RISK.match(path), path)
+        self.assertFalse(REPORT.HIGH_RISK.match("scripts/对照.py"))
+
     def test_history_keeps_only_maintainer_feedback(self):
         prs = [{"number": 7, "title": "fix: x", "state": "CLOSED", "mergedAt": None, "body": "b"}]
         comments = {7: [{"author_association": "OWNER", "user": {"login": "o"}, "body": "方向不对：别改默认字号"},
@@ -126,6 +136,25 @@ class GuardTests(unittest.TestCase):
         body = REPORT.render_body("## 观察到的问题\n…", verdict, None, ["scripts/check_all.py"], True, "", "01.md")
         self.assertIn("scripts/check_all.py", body)
         self.assertIn("不能被放宽", body)
+
+
+class SplitScoringTest(unittest.TestCase):
+    """选手渲染和裁判打分分开跑、产物挪到别处，结果与一步跑完一致；选手少交用例记为崩溃。"""
+
+    def test_render_then_check_elsewhere_matches_bench(self):
+        import shutil
+        name = "02-字体与图层小样"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            one = SCORE.bench(ROOT, tmp / "one", [name])
+            SCORE.render_all(ROOT, tmp / "rendered", [name])
+            shutil.move(str(tmp / "rendered"), str(tmp / "moved"))
+            two = SCORE.check_all_rendered(tmp / "moved", tmp / "scored", [name])
+            self.assertEqual(SCORE.compare(one, two)["changed_pages"], [])
+            self.assertEqual(one["summary"]["errors"], two["summary"]["errors"])
+            shutil.rmtree(tmp / "moved" / name)
+            three = SCORE.check_all_rendered(tmp / "moved", tmp / "scored3", [name])
+            self.assertEqual(three["summary"]["crashed"], 1)
 
 
 class BenchSmokeTest(unittest.TestCase):

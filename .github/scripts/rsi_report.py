@@ -17,16 +17,33 @@ from pathlib import Path
 
 # 改进 Agent 碰不得的路径：工作流和 Agent 提示、许可证、随包字体、基准用例和裁判本身。
 FORBIDDEN = re.compile(r"^(\.github/|LICENSE$|assets/fonts/|bench/|tools/rsi_score\.py$|tests/test_rsi\.py$)")
-# 改到这些文件时 PR 标为高风险：红线检查、渲染默认值。
-HIGH_RISK = re.compile(r"^scripts/(check_all|render|build|手排)\.py$")
+# 改到这些文件时 PR 标为高风险：红线检查和它调用的规则库、渲染与版式默认值、依赖。
+HIGH_RISK = re.compile(r"^(scripts/(check_all|render|build|layouts_v2|手排|io_paths|验证背景|验证排版|验证留白|浅色排版)\.py"
+                       r"|requirements\.txt)$")
 MAINTAINERS = {"OWNER", "MEMBER", "COLLABORATOR"}
 LIMIT = 1500
 
 
+def parse_porcelain_z(out):
+    """git status --porcelain -z：每条「XY 路径」以 NUL 结尾，路径不加引号；改名时后面再跟一条原路径。"""
+    files, items, i = [], out.split("\0"), 0
+    while i < len(items):
+        entry = items[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        files.append(entry[3:])
+        if entry[0] in "RC":          # 改名/复制：下一项是原路径，原路径也算改动
+            if i < len(items) and items[i]:
+                files.append(items[i])
+            i += 1
+    return files
+
+
 def changed_files():
-    out = subprocess.run(["git", "-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=all"],
+    out = subprocess.run(["git", "status", "--porcelain", "-z", "--untracked-files=all"],
                          capture_output=True, text=True, check=True).stdout
-    return [line[3:].split(" -> ")[-1] for line in out.splitlines() if line.strip()]
+    return parse_porcelain_z(out)
 
 
 def guard(mode, files):
