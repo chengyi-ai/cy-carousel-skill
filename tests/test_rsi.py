@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -118,6 +119,49 @@ class CompareTests(unittest.TestCase):
 
     def test_unchanged_pages_need_no_review(self):
         self.assertEqual(SCORE.compare(score(case()), score(case()), None)["decision"], "propose")
+
+
+class CompareCliTests(unittest.TestCase):
+    """命令行 compare 的 --env / --deps 组合：缺文件、只给其一时都要在 env_diff 里说清楚，不能静默。"""
+
+    def run_cli(self, tmp, *extra):
+        base = tmp / "score.json"
+        base.write_text(json.dumps(score(case())), encoding="utf-8")
+        out = tmp / "verdict.json"
+        with mock.patch("sys.stdout"):
+            code = SCORE.main(["compare", str(base), str(base), "--out", str(out), *map(str, extra)])
+        return code, json.loads(out.read_text(encoding="utf-8"))
+
+    def test_deps_without_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "deps.txt").write_text("drifted\n", encoding="utf-8")
+            code, verdict = self.run_cli(tmp, "--deps", tmp / "deps.txt")
+            self.assertEqual(code, 0)
+            self.assertEqual(verdict["env_diff"], ["候选的依赖与锁定版本冲突，按不加约束的方式安装"])
+
+    def test_missing_deps_file_is_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            _, verdict = self.run_cli(tmp, "--deps", tmp / "没有这个文件.txt")
+            self.assertEqual(len(verdict["env_diff"]), 1)
+            self.assertIn("缺少候选的依赖安装记录", verdict["env_diff"][0])
+
+    def test_env_and_locked_deps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "a.txt").write_text("numpy==2.1.0\n", encoding="utf-8")
+            (tmp / "b.txt").write_text("numpy==2.2.0\n", encoding="utf-8")
+            (tmp / "deps.txt").write_text("locked", encoding="utf-8")
+            _, verdict = self.run_cli(tmp, "--env", tmp / "a.txt", tmp / "b.txt", "--deps", tmp / "deps.txt")
+            self.assertEqual(verdict["env_diff"], ["numpy：numpy==2.1.0 → numpy==2.2.0"])
+            _, missing = self.run_cli(tmp, "--env", tmp / "a.txt", tmp / "没有.txt")
+            self.assertEqual(missing["env_diff"], ["缺少一侧的依赖记录，无法确认两边环境一致"])
+
+    def test_no_env_options_means_empty_env_diff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, verdict = self.run_cli(Path(tmp))
+            self.assertEqual(verdict["env_diff"], [])
 
 
 class GuardTests(unittest.TestCase):
