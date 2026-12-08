@@ -1,0 +1,213 @@
+name: Agent RSI
+
+# 递归自我改进：试做 → 找卡点 → 改 Skill → 冻结裁判重新打分 → 没有退步才提 PR。
+# 说明见 docs/rsi-workflow.md。合并永远由维护者决定。
+on:
+  schedule:
+    - cron: "17 19 * * 0"   # 每周一 03:17（北京时间）
+  workflow_dispatch:
+    inputs:
+      brief:
+        description: 试做题目（bench/briefs/ 下的文件名，留空按周轮换）
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-rsi
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          HAS_CREDENTIALS: ${{ secrets.ANTHROPIC_API_KEY != '' || secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+          # 定时运行要维护者打开 AGENT_RSI；手动运行不受这个开关限制。
+          ENABLED: ${{ github.event_name == 'workflow_dispatch' || vars.AGENT_RSI == 'true' }}
+        run: |
+          ready=true
+          if [ "$HAS_CREDENTIALS" != "true" ]; then
+            echo "::notice::未配置 ANTHROPIC_API_KEY 或 CLAUDE_CODE_OAUTH_TOKEN，跳过 RSI。配置方法见 docs/agent-workflow.md"
+            ready=false
+          elif [ "$ENABLED" != "true" ]; then
+            echo "::notice::仓库变量 AGENT_RSI 不是 true，跳过定时 RSI。"
+            ready=false
+          else
+            # 上一轮的 RSI PR 还没处理完就不再开新的，避免改动叠在一起、互相干扰评分。
+            open="$(gh pr list --label rsi --state open --json number --jq 'length')"
+            if [ "$open" != "0" ]; then
+              echo "::notice::还有 ${open} 个未处理的 RSI PR，本轮跳过。"
+              ready=false
+            fi
+          fi
+          echo "ready=${ready}" >> "$GITHUB_OUTPUT"
+
+  rsi:
+    needs: preflight
+    if: needs.preflight.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      MODEL_ARG: ${{ vars.AGENT_MODEL != '' && format('--model {0}', vars.AGENT_MODEL) || '' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch || 'main' }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: |
+          # jieba 只有源码包，新版 Python 上要先升级 setuptools 才装得上。
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install -r requirements.txt
+
+      - name: Freeze judge and score baseline
+        run: |
+          # 裁判冻结在基线提交上：基准用例、check_all 和评分脚本都从这份副本里取，Agent 改不到。
+          git worktree add --detach .rsi/judge HEAD
+          python .rsi/judge/tools/rsi_score.py bench --subject . --out .rsi/baseline
+
+      - name: Prepare probe
+        env:
+          BRIEF_INPUT: ${{ inputs.brief }}
+        run: |
+          mapfile -t briefs < <(ls .rsi/judge/bench/briefs/*.md | sort)
+          if [ -n "$BRIEF_INPUT" ]; then
+            brief=".rsi/judge/bench/briefs/$(basename "$BRIEF_INPUT")"
+            [ -f "$brief" ] || { echo "::error::没有这个试做题目：$BRIEF_INPUT"; exit 1; }
+          else
+            week=$((10#$(date -u +%V)))
+            brief="${briefs[$((week % ${#briefs[@]}))]}"
+          fi
+          basename "$brief" > .rsi/brief.txt
+          python .rsi/judge/bench/make_assets.py .rsi/probe
+          cp "$brief" .rsi/probe/题目.md
+          echo "试做题目：$(cat .rsi/brief.txt)"
+
+      - name: Probe (follow SKILL.md)
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          prompt: |
+            阅读 .github/agent/rsi-probe.md 并严格按其执行。笔记目录是 .rsi/probe/，题目在 .rsi/probe/题目.md。
+          claude_args: >-
+            --allowedTools "Read,Glob,Grep,Edit,MultiEdit,Write,Bash(python:*),Bash(python3:*),Bash(ls:*)"
+            --max-turns 120
+            ${{ env.MODEL_ARG }}
+
+      - name: Check probe stayed in .rsi/
+        run: python .github/scripts/rsi_report.py guard probe
+
+      - name: Score probe
+        run: python .rsi/judge/tools/rsi_score.py probe --subject . --note .rsi/probe --out .rsi/probe-score.json
+
+      - name: Collect RSI history
+        run: |
+          mkdir -p .agent-in .agent-out
+          python .github/scripts/rsi_report.py history > .agent-in/rsi-history.json
+
+      - name: Improve the skill
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          prompt: |
+            阅读 .github/agent/rsi-improve.md 并严格按其执行。
+          claude_args: >-
+            --allowedTools "Read,Glob,Grep,Edit,MultiEdit,Write,Bash(python:*),Bash(python3:*),Bash(git diff:*),Bash(git status:*),Bash(ls:*)"
+            --max-turns 80
+            ${{ env.MODEL_ARG }}
+
+      - id: changes
+        name: Check boundaries
+        run: |
+          python .github/scripts/rsi_report.py guard improve
+          if [ -n "$(git status --porcelain)" ]; then echo "any=true" >> "$GITHUB_OUTPUT"; else echo "any=false" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Score candidate with the frozen judge
+        if: steps.changes.outputs.any == 'true'
+        run: |
+          python .rsi/judge/tools/rsi_score.py bench --subject . --out .rsi/candidate
+          python .rsi/judge/tools/rsi_score.py compare .rsi/baseline/score.json .rsi/candidate/score.json \
+            --out .rsi/verdict-draft.json || true
+          python -c "import json,sys;d=json.load(open('.rsi/verdict-draft.json'));print('changed=' + ('true' if d['changed_pages'] else 'false'))" >> "$GITHUB_OUTPUT"
+        id: score
+
+      - name: Visual review (before vs after)
+        if: steps.score.outputs.changed == 'true'
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          prompt: |
+            阅读 .github/agent/rsi-review.md 并严格按其执行。
+          claude_args: >-
+            --allowedTools "Read,Glob,Grep,Write"
+            --max-turns 40
+            ${{ env.MODEL_ARG }}
+
+      - id: gate
+        name: Gate
+        if: steps.changes.outputs.any == 'true'
+        run: |
+          # 评审 Agent 只能写 .rsi/review.json；仓库里的改动应与评审前一致。
+          python .github/scripts/rsi_report.py guard improve
+          if python .rsi/judge/tools/rsi_score.py compare .rsi/baseline/score.json .rsi/candidate/score.json \
+               --review .rsi/review.json --out .rsi/verdict.json; then
+            echo "propose=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "propose=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rsi-${{ github.run_id }}
+          retention-days: 30
+          path: |
+            .rsi/
+            !.rsi/judge/
+            .agent-out/
+
+      - id: pr
+        name: Open PR
+        if: steps.gate.outputs.propose == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.AGENT_GITHUB_TOKEN || github.token }}
+          PUSH_TOKEN: ${{ secrets.AGENT_GITHUB_TOKEN || github.token }}
+          USING_FALLBACK_TOKEN: ${{ secrets.AGENT_GITHUB_TOKEN == '' }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+        run: .github/scripts/open_rsi_pr.sh
+
+      - name: Summary
+        if: always()
+        env:
+          PR_URL: ${{ steps.pr.outputs.pr_url }}
+        run: python .github/scripts/rsi_report.py summary --pr-url "$PR_URL" >> "$GITHUB_STEP_SUMMARY" || true

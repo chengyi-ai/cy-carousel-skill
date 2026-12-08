@@ -23,5 +23,6 @@
   {"name": "agent:in-progress", "color": "5319e7", "description": "Agent 正在编码"},
   {"name": "agent:pr-open", "color": "5319e7", "description": "Agent 已提交 PR"},
   {"name": "agent:failed", "color": "e99695", "description": "Agent 未能完成，需要人工接手"},
-  {"name": "agent-pr", "color": "5319e7", "description": "由 Agent 生成的 PR"}
+  {"name": "agent-pr", "color": "5319e7", "description": "由 Agent 生成的 PR"},
+  {"name": "rsi", "color": "1d76db", "description": "RSI 递归自我改进工作流生成的 PR"}
 ]

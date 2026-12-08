@@ -12,9 +12,10 @@
   - `*.swift`：macOS Vision / AppKit 工具，只在 macOS 上可用。
 - `assets/fonts/`：随包字体（SIL OFL 1.1），许可证和 SHA256 记在 `来源与许可证.json`。
 - `examples/`：样板（全套预览、文案、制作脚本）。
-- `tools/`：维护用脚本（`validate_repo.py` 仓库检查、`submit_feedback.py` 登记反馈），不属于 Skill 流程。
+- `tools/`：维护用脚本（`validate_repo.py` 仓库检查、`submit_feedback.py` 登记反馈、`rsi_score.py` RSI 评分），不属于 Skill 流程。
+- `bench/`：RSI 基准用例（`cases/`）、试做题目（`briefs/`）和离线素材生成（`make_assets.py`）。它和 `tools/rsi_score.py` 是 RSI 的裁判，只由维护者改，见 `docs/rsi-workflow.md`。
 - `tests/`：`unittest` 测试。
-- `.github/`：CI 与 Agent 工作流，见 `docs/agent-workflow.md`。
+- `.github/`：CI 与 Agent 工作流，见 `docs/agent-workflow.md`；RSI 递归自我改进工作流见 `docs/rsi-workflow.md`。
 
 ## 不可违背的原则
 

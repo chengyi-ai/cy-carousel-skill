@@ -21,6 +21,8 @@
                           ⑤ Validate CI + Agent Review ──► 维护者审查合并（可 @claude 继续改）
 ```
 
+另有一条由 Agent 自己试做、自己找问题的定时改进线（RSI），见 [rsi-workflow.md](rsi-workflow.md)。
+
 ## 各阶段
 
 | 阶段 | 工作流 | 触发 | 产出 |
@@ -31,6 +33,7 @@
 | ③ 编码 | `agent-implement.yml` | 满足自动条件、维护者加 `agent:implement`、手动运行 | 改动 + 测试，跑通 `tools/validate_repo.py` 与 `unittest` |
 | ④ PR | `.github/scripts/open_agent_pr.sh` | ③ 完成后 | `agent/issue-N` 分支上的 PR，`Closes #N`；测试失败则提交为草稿 |
 | ⑤ 审查 | `validate.yml`、`agent-review.yml`、`claude.yml` | PR 打开/更新；维护者 `@claude` | CI 结果、Agent 行内审查意见；`@claude` 可按意见继续改 |
+| RSI | `agent-rsi.yml` | 每周定时（需 `AGENT_RSI=true`）、手动运行 | 试做 → 改进 → 冻结裁判打分 → `agent/rsi-日期` 分支上的 PR，见 [rsi-workflow.md](rsi-workflow.md) |
 | 收尾 | `agent-cleanup.yml` | PR 关闭 | 合并后摘掉关联 issue 上的 `agent:*`、`status:awaiting-maintainer` 过程标签；未合并就关闭只摘 `agent:pr-open` |
 
 CI（`validate.yml`）在 Linux 上跑：仓库检查、单元测试，以及用随包字体渲染一页样张的冒烟测试。依赖 macOS Vision 的 Swift 工具不在 CI 范围内。
@@ -59,6 +62,7 @@ CI（`validate.yml`）在 Linux 上跑：仓库检查、单元测试，以及用
 4. **Variables**
    - `AGENT_AUTO_IMPLEMENT`：`true` 开启自动编码，默认关闭。
    - `AGENT_MODEL`：可选，指定 Agent 使用的模型；留空用默认值。
+   - `AGENT_RSI`：`true` 开启每周一次的 RSI 定时运行，默认关闭。
 5. **标签**：Actions 页手动运行一次 **Sync Labels**（之后修改 `.github/labels.json` 会自动同步）。
 6. **@claude 交互**：在本地 Claude Code 里运行 `/install-github-app`，或安装 [Claude GitHub App](https://github.com/apps/claude)。
 7. **分支保护**（Settings → Branches → `main`）：要求 PR、至少 1 个审批、必需检查 `validate (3.10)`、`validate (3.13)`。

@@ -16,9 +16,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SKILL_NAME = "cy-carousel"
 # SKILL.md / README.md 里用反引号或 Markdown 链接引用的仓库内路径，必须真实存在。
-PATH_PREFIXES = ("scripts/", "references/", "examples/", "assets/", "tools/", "docs/", "tests/")
+PATH_PREFIXES = ("scripts/", "references/", "examples/", "assets/", "tools/", "docs/", "tests/", "bench/")
 PATH_PATTERN = re.compile(r"(?:`|\]\()((?:%s)[^`)\s]*)" % "|".join(re.escape(p) for p in PATH_PREFIXES))
-REQUIRED_FILES = ("SKILL.md", "README.md", "LICENSE", "requirements.txt", "CLAUDE.md", "docs/agent-workflow.md")
+REQUIRED_FILES = ("SKILL.md", "README.md", "LICENSE", "requirements.txt", "CLAUDE.md", "docs/agent-workflow.md",
+                  "docs/rsi-workflow.md")
 
 
 def check_skill(errors):
@@ -35,7 +36,7 @@ def check_skill(errors):
 
 
 def check_referenced_paths(errors):
-    for doc in ("SKILL.md", "README.md", "CLAUDE.md", "docs/agent-workflow.md"):
+    for doc in ("SKILL.md", "README.md", "CLAUDE.md", "docs/agent-workflow.md", "docs/rsi-workflow.md"):
         for raw in PATH_PATTERN.findall((ROOT / doc).read_text(encoding="utf-8")):
             path = raw.split("#", 1)[0].rstrip("/.,，。")
             if any(ch in path for ch in "*{<"):
@@ -67,7 +68,7 @@ def check_fonts(errors):
 
 def check_python(errors):
     files = sorted(ROOT.glob("scripts/*.py")) + sorted(ROOT.glob("examples/*/*.py"))
-    files += sorted(ROOT.glob("tools/*.py")) + sorted(ROOT.glob(".github/scripts/*.py"))
+    files += sorted(ROOT.glob("tools/*.py")) + sorted(ROOT.glob(".github/scripts/*.py")) + sorted(ROOT.glob("bench/**/*.py"))
     with tempfile.TemporaryDirectory() as tmp:
         for i, path in enumerate(files):
             try:
@@ -86,6 +87,21 @@ def check_examples(errors):
                 errors.append(f"样板缺文件：{folder.relative_to(ROOT)}/{name}")
 
 
+def check_bench(errors):
+    """RSI 基准：至少一个用例（含 制作.py）和一个试做题目；工作流引用的 Agent 提示都在。"""
+    cases = [p for p in sorted((ROOT / "bench/cases").glob("*")) if p.is_dir()] if (ROOT / "bench/cases").is_dir() else []
+    if not cases:
+        errors.append("bench/cases/ 下没有基准用例")
+    for case in cases:
+        if not (case / "制作.py").is_file():
+            errors.append(f"基准用例缺 制作.py：{case.relative_to(ROOT)}")
+    if not list((ROOT / "bench/briefs").glob("*.md")):
+        errors.append("bench/briefs/ 下没有试做题目")
+    for name in ("rsi-probe.md", "rsi-improve.md", "rsi-review.md"):
+        if not (ROOT / ".github/agent" / name).is_file():
+            errors.append(f"缺少 Agent 提示：.github/agent/{name}")
+
+
 def check_labels(errors):
     labels = json.loads((ROOT / ".github/labels.json").read_text(encoding="utf-8"))
     names = [label["name"] for label in labels]
@@ -100,7 +116,7 @@ def validate():
     errors = [f"缺少文件：{name}" for name in REQUIRED_FILES if not (ROOT / name).is_file()]
     if errors:
         return errors
-    for check in (check_skill, check_referenced_paths, check_fonts, check_python, check_examples, check_labels):
+    for check in (check_skill, check_referenced_paths, check_fonts, check_python, check_examples, check_bench, check_labels):
         check(errors)
     return errors
 
