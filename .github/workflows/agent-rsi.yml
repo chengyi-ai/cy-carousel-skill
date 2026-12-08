@@ -325,13 +325,20 @@ jobs:
             --max-turns 40
             ${{ env.MODEL_ARG }}
 
+      - name: Collect review result
+        if: always()
+        run: |
+          # upload-artifact 默认跳过以点开头的路径，先挪到普通目录再上传。
+          mkdir -p "$RUNNER_TEMP/review-out"
+          cp .rsi/review.json "$RUNNER_TEMP/review-out/review.json" 2>/dev/null || echo "::warning::评审 Agent 没有写出 .rsi/review.json，成图有变化时 gate 会判拒绝"
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: rsi-review-${{ github.run_id }}
           retention-days: 30
-          path: .rsi/review.json
-          if-no-files-found: ignore
+          path: ${{ runner.temp }}/review-out/
+          if-no-files-found: warn
 
   # ⑥ 判定 + 提 PR：不运行任何候选代码。判定、边界检查和建 PR 脚本都用打补丁前复制出来的基线版本。
   gate:
