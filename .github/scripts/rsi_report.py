@@ -18,8 +18,9 @@ from pathlib import Path
 # 改进 Agent 碰不得的路径：工作流和 Agent 提示、许可证、随包字体、基准用例和裁判本身。
 FORBIDDEN = re.compile(r"^(\.github/|LICENSE$|assets/fonts/|bench/|tools/rsi_score\.py$|tests/test_rsi\.py$)")
 # 改到这些文件时 PR 标为高风险：红线检查和它调用的规则库、渲染与版式默认值、依赖。
+# tools/validate_repo.py 也算：候选的测试结果由候选自己的 job 产出，弱化校验的补丁要人工把关。
 HIGH_RISK = re.compile(r"^(scripts/(check_all|render|build|layouts_v2|手排|io_paths|验证背景|验证排版|验证留白|浅色排版)\.py"
-                       r"|requirements\.txt)$")
+                       r"|requirements\.txt|tools/validate_repo\.py)$")
 MAINTAINERS = {"OWNER", "MEMBER", "COLLABORATOR"}
 LIMIT = 1500
 
@@ -119,6 +120,9 @@ def render_body(agent_body, verdict, probe, files, tests_ok, run_url, brief):
              "**退步**", bullet(verdict.get("regressions")), ""]
     changed = verdict.get("changed_pages") or []
     parts += [f"**成图有变化的页**（{len(changed)} 页）", bullet(changed[:20], "没有，渲染结果逐字节一致"), ""]
+    env_diff = verdict.get("env_diff") or []
+    if env_diff:
+        parts += ["**基线与候选的依赖版本不同**，上面的成图变化可能有一部分来自环境：", bullet(env_diff[:20]), ""]
     review = verdict.get("visual_review")
     if review:
         parts += [f"**看图评审**：{review.get('verdict')}——{review.get('reason', '')}", ""]

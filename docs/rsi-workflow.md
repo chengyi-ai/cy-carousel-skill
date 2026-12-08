@@ -55,6 +55,8 @@ RSI（Recursive Self-Improvement，递归自我改进）是在 [Agent 驱动的�
 - 成图有变化但没有有效的评审结果（评审没运行、没写 `review.json`、`verdict` 不合法）→ 拒绝；
 - 其余情况提 PR，PR 里写明哪些变好了、哪些页的成图有变化。
 
+基线和候选在不同的 runner 上渲染。`improve` 在任何 Agent 运行之前导出 `pip freeze`，`candidate` 和 `judge` 按这份版本约束安装依赖，所以成图差异只来自代码。补丁改了 `requirements.txt`、和锁定版本冲突时，候选退回不加约束安装；两边依赖版本的差异会写进判定结果的 `env_diff` 和 PR 说明，提醒评审和维护者。
+
 建议项只作参考（`SKILL.md`：别为凑指标改版式），所以门禁只要求它**不增加**，不要求减少。
 
 ## 为什么裁判要冻结
@@ -75,7 +77,7 @@ RSI（Recursive Self-Improvement，递归自我改进）是在 [Agent 驱动的�
 - 候选代码只在没有密钥、只读权限的 `candidate` job 里运行，拿不到推送或建 PR 用的令牌。`gate` 的判定、边界检查和建 PR 脚本，都是打补丁前复制出来的基线版本。
 - 候选交来的渲染报告只当数据：裁判把其中的成图路径一律改指交来的 `pages/pNN.png`，少交的用例记为崩溃。
 - 改进 Agent 不能修改 `bench/`、`tools/rsi_score.py`、`tests/test_rsi.py`、`.github/`、`LICENSE`、`assets/fonts/`，改了整轮作废。
-- 改到 `check_all.py` 及其调用的检查规则库、`render.py`、`build.py`、`layouts_v2.py`、`手排.py` 或 `requirements.txt` 的 PR 自动加 `risk:high`，并提示审查者对照前后样张。即使本轮评分不受影响，合并后它会成为下一轮的裁判，所以必须人工把关。
+- 改到 `check_all.py` 及其调用的检查规则库、`render.py`、`build.py`、`layouts_v2.py`、`手排.py`、`requirements.txt` 或 `tools/validate_repo.py` 的 PR 自动加 `risk:high`，并提示审查者对照前后样张。即使本轮评分不受影响，合并后它会成为下一轮的裁判，所以必须人工把关。
 - 试做 Agent 只能写被忽略的 `.rsi/` 目录，碰了仓库文件即中止；看图评审 Agent 所在 job 只交出 `review.json`，别的改动不会被用到。
 - 剩下的风险是补丁里的代码伪造自己的产物：例如渲染报告里的数据造假，或者让测试结果文件写成通过。这类改动一定出现在 PR 的 diff 里，审查时要留意。PR 打开后 `validate.yml` 还会独立再跑一遍测试。
 
@@ -99,7 +101,7 @@ RSI（Recursive Self-Improvement，递归自我改进）是在 [Agent 驱动的�
 
 | 想做什么 | 怎么做 |
 |---|---|
-| 立刻跑一轮 | Actions → **Agent RSI** → Run workflow，可指定试做题目 |
+| 立刻跑一轮 | Actions → **Agent RSI** → Run workflow，可指定试做题目。还有未处理的 `rsi` PR 时，手动运行会直接失败并说明原因 |
 | 看本轮发生了什么 | 运行页的 Summary；成品、卡点、前后样张在运行产物 `rsi-<run_id>` 里 |
 | 不接受某个方向 | 关闭 PR 并评论原因，下一轮会读到 |
 | 本地跑基准 | `python tools/rsi_score.py bench --out .rsi/baseline` |
