@@ -171,7 +171,7 @@ cy-carousel/
     └── 04-AI幻觉/          全套预览、制作.py、标题/正文
 ```
 
-维护用的文件不属于 Skill 流程：`CLAUDE.md`（给 Agent 的项目约定）、`tools/`（仓库检查、登记反馈）、`tests/`、`docs/`、`.github/`（CI 与反馈处理工作流）。
+维护用的文件不属于 Skill 流程：`CLAUDE.md`（给 Agent 的项目约定）、`tools/`（仓库检查、登记反馈、RSI 评分）、`bench/`（RSI 基准用例和试做题目）、`tests/`、`docs/`、`.github/`（CI、反馈处理和 RSI 工作流）。
 
 示例只带全套预览、文案和制作脚本，原图、论文 PDF 和事实表没有放进仓库。
 
@@ -212,6 +212,8 @@ cy-carousel/
 遇到渲染问题或有想法，直接[提 issue](https://github.com/chengyi-ai/cy-carousel-skill/issues/new/choose)，渲染问题附上出问题那一页的截图。
 
 提交后 Agent 会自动读代码评估可行性，在 issue 下回复结论和实现思路；维护者确认后由 Agent 写代码、跑测试、提 PR，合并前一定有人审。社媒、群聊里的反馈也能登记进来，整套流程和配置见 [docs/agent-workflow.md](docs/agent-workflow.md)。
+
+除了等反馈，Agent 每周还会自己照 `SKILL.md` 试做一套轮播，记下卡住的地方，改进 Skill 后用冻结的评分标准重新打分，没有退步才提 PR（RSI，递归自我改进），见 [docs/rsi-workflow.md](docs/rsi-workflow.md)。
 
 ## 许可
 

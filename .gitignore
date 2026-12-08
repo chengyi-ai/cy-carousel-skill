@@ -5,3 +5,4 @@ __pycache__/
 venv/
 .agent-in/
 .agent-out/
+.rsi/
