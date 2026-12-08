@@ -1,7 +1,11 @@
 name: Agent RSI
 
-# 递归自我改进：试做 → 找卡点 → 改 Skill → 冻结裁判重新打分 → 没有退步才提 PR。
+# 递归自我改进：试做 → 找卡点 → 改 Skill → 裁判重新打分 → 看图评审 → 没有退步才提 PR。
 # 说明见 docs/rsi-workflow.md。合并永远由维护者决定。
+#
+# 隔离：运行 Agent 的 job（improve、review）与打分、判定的 job（judge、gate）分开。后两者在全新的
+# runner 上检出基线提交，只从前面的 job 拿走改动补丁（change.patch）和评审结论（review.json），
+# Agent 在自己工作区里对裁判、基线分数做的任何改动都带不过来；想影响分数只能写进补丁，也就会出现在 PR 的 diff 里。
 on:
   schedule:
     - cron: "17 19 * * 0"   # 每周一 03:17（北京时间）
@@ -18,6 +22,9 @@ permissions:
 concurrency:
   group: agent-rsi
   cancel-in-progress: false
+
+env:
+  MODEL_ARG: ${{ vars.AGENT_MODEL != '' && format('--model {0}', vars.AGENT_MODEL) || '' }}
 
 jobs:
   preflight:
@@ -52,26 +59,30 @@ jobs:
           fi
           echo "ready=${ready}" >> "$GITHUB_OUTPUT"
 
-  rsi:
+  # ① 试做 + ② 改进：两个 Agent 在这里运行，产出只有补丁和说明。
+  improve:
     needs: preflight
     if: needs.preflight.outputs.ready == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 120
     permissions:
-      contents: write
-      pull-requests: write
-      actions: write
+      contents: read
+      pull-requests: read
       id-token: write
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-      MODEL_ARG: ${{ vars.AGENT_MODEL != '' && format('--model {0}', vars.AGENT_MODEL) || '' }}
+    outputs:
+      base_sha: ${{ steps.base.outputs.sha }}
+      changed: ${{ steps.export.outputs.changed }}
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.repository.default_branch || 'main' }}
           persist-credentials: false
+
+      - id: base
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-python@v7
         with:
@@ -83,26 +94,26 @@ jobs:
           python -m pip install --upgrade pip setuptools wheel
           python -m pip install -r requirements.txt
 
-      - name: Freeze judge and score baseline
+      - name: Score baseline for reference
         run: |
-          # 裁判冻结在基线提交上：基准用例、check_all 和评分脚本都从这份副本里取，Agent 改不到。
-          git worktree add --detach .rsi/judge HEAD
-          python .rsi/judge/tools/rsi_score.py bench --subject . --out .rsi/baseline
+          # 这份基线分只给改进 Agent 参考；真正的判定在 judge job 里重新算。
+          git worktree add --detach "$RUNNER_TEMP/judge" HEAD
+          python "$RUNNER_TEMP/judge/tools/rsi_score.py" bench --subject . --out .rsi/baseline
 
       - name: Prepare probe
         env:
           BRIEF_INPUT: ${{ inputs.brief }}
         run: |
-          mapfile -t briefs < <(ls .rsi/judge/bench/briefs/*.md | sort)
+          mapfile -t briefs < <(ls "$RUNNER_TEMP"/judge/bench/briefs/*.md | sort)
           if [ -n "$BRIEF_INPUT" ]; then
-            brief=".rsi/judge/bench/briefs/$(basename "$BRIEF_INPUT")"
+            brief="$RUNNER_TEMP/judge/bench/briefs/$(basename "$BRIEF_INPUT")"
             [ -f "$brief" ] || { echo "::error::没有这个试做题目：$BRIEF_INPUT"; exit 1; }
           else
             week=$((10#$(date -u +%V)))
             brief="${briefs[$((week % ${#briefs[@]}))]}"
           fi
           basename "$brief" > .rsi/brief.txt
-          python .rsi/judge/bench/make_assets.py .rsi/probe
+          python "$RUNNER_TEMP/judge/bench/make_assets.py" .rsi/probe
           cp "$brief" .rsi/probe/题目.md
           echo "试做题目：$(cat .rsi/brief.txt)"
 
@@ -125,7 +136,8 @@ jobs:
         run: python .github/scripts/rsi_report.py guard probe
 
       - name: Score probe
-        run: python .rsi/judge/tools/rsi_score.py probe --subject . --note .rsi/probe --out .rsi/probe-score.json
+        # 试做成品的分数只进 PR 说明和摘要，不参与判定。
+        run: python "$RUNNER_TEMP/judge/tools/rsi_score.py" probe --subject . --note .rsi/probe --out .rsi/probe-score.json
 
       - name: Collect RSI history
         run: |
@@ -145,23 +157,110 @@ jobs:
             --max-turns 80
             ${{ env.MODEL_ARG }}
 
-      - id: changes
-        name: Check boundaries
+      - id: export
+        name: Check boundaries and export patch
         run: |
           python .github/scripts/rsi_report.py guard improve
-          if [ -n "$(git status --porcelain)" ]; then echo "any=true" >> "$GITHUB_OUTPUT"; else echo "any=false" >> "$GITHUB_OUTPUT"; fi
+          OUT="$RUNNER_TEMP/rsi-work"
+          mkdir -p "$OUT"
+          git add -A
+          git diff --cached --binary > "$OUT/change.patch"
+          if [ -s "$OUT/change.patch" ]; then echo "changed=true" >> "$GITHUB_OUTPUT"; else echo "changed=false" >> "$GITHUB_OUTPUT"; fi
+          cp -r .agent-out "$OUT/agent-out"
+          cp .rsi/brief.txt .rsi/probe-score.json "$OUT/" 2>/dev/null || true
+          cp -r .rsi/probe "$OUT/probe" 2>/dev/null || true
 
-      - name: Score candidate with the frozen judge
-        if: steps.changes.outputs.any == 'true'
+      - name: Summary (no change)
+        if: always() && steps.export.outputs.changed != 'true'
+        run: python .github/scripts/rsi_report.py summary >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Upload work
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rsi-work-${{ github.run_id }}
+          retention-days: 30
+          path: ${{ runner.temp }}/rsi-work/
+
+  # ③ 打分：全新 runner、全新检出的基线提交当裁判，只把补丁打到另一份副本上当选手。不运行 Agent。
+  judge:
+    needs: improve
+    if: needs.improve.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      pages_changed: ${{ steps.draft.outputs.pages_changed }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.improve.outputs.base_sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
         run: |
-          python .rsi/judge/tools/rsi_score.py bench --subject . --out .rsi/candidate
-          python .rsi/judge/tools/rsi_score.py compare .rsi/baseline/score.json .rsi/candidate/score.json \
-            --out .rsi/verdict-draft.json || true
-          python -c "import json,sys;d=json.load(open('.rsi/verdict-draft.json'));print('changed=' + ('true' if d['changed_pages'] else 'false'))" >> "$GITHUB_OUTPUT"
-        id: score
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install -r requirements.txt
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rsi-work-${{ github.run_id }}
+          path: ${{ runner.temp }}/work
+
+      - name: Build candidate
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/cand" HEAD
+          cd "$RUNNER_TEMP/cand"
+          git apply --index "$RUNNER_TEMP/work/change.patch"
+          python "$GITHUB_WORKSPACE/.github/scripts/rsi_report.py" guard improve
+
+      - id: draft
+        name: Score baseline and candidate
+        run: |
+          python tools/rsi_score.py bench --subject . --out "$RUNNER_TEMP/scores/baseline"
+          python tools/rsi_score.py bench --subject "$RUNNER_TEMP/cand" --out "$RUNNER_TEMP/scores/candidate"
+          python tools/rsi_score.py compare "$RUNNER_TEMP/scores/baseline/score.json" "$RUNNER_TEMP/scores/candidate/score.json" \
+            --allow-missing-review --out "$RUNNER_TEMP/scores/verdict-draft.json" || true
+          python -c "import json,sys;d=json.load(open(sys.argv[1]));print('pages_changed=' + ('true' if d['changed_pages'] else 'false'))" \
+            "$RUNNER_TEMP/scores/verdict-draft.json" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rsi-scores-${{ github.run_id }}
+          retention-days: 30
+          path: ${{ runner.temp }}/scores/
+
+  # ④ 看图评审：成图有变化时运行。这个 job 只交出 review.json。
+  review:
+    needs: [improve, judge]
+    if: needs.judge.outputs.pages_changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.improve.outputs.base_sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rsi-scores-${{ github.run_id }}
+          path: .rsi
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rsi-work-${{ github.run_id }}
+          path: ${{ runner.temp }}/work
+
+      - run: cp -r "$RUNNER_TEMP/work/agent-out" .agent-out
 
       - name: Visual review (before vs after)
-        if: steps.score.outputs.changed == 'true'
         uses: anthropics/claude-code-action@v1
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -174,35 +273,81 @@ jobs:
             --max-turns 40
             ${{ env.MODEL_ARG }}
 
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rsi-review-${{ github.run_id }}
+          retention-days: 30
+          path: .rsi/review.json
+          if-no-files-found: ignore
+
+  # ⑤ 判定 + 提 PR：全新 runner，判定代码来自基线提交；成图有变化却没有有效评审时判拒绝。
+  gate:
+    needs: [improve, judge, review]
+    if: >-
+      always() && needs.judge.result == 'success' &&
+      (needs.review.result == 'success' || needs.review.result == 'skipped' || needs.review.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    env:
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.improve.outputs.base_sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install -r requirements.txt
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rsi-work-${{ github.run_id }}
+          path: ${{ runner.temp }}/work
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rsi-scores-${{ github.run_id }}
+          path: ${{ runner.temp }}/scores
+
+      - uses: actions/download-artifact@v4
+        # 评审没运行或没写出结果时没有这个产物；compare 会在成图有变化时据此拒绝。
+        continue-on-error: true
+        with:
+          name: rsi-review-${{ github.run_id }}
+          path: ${{ runner.temp }}/review
+
       - id: gate
         name: Gate
-        if: steps.changes.outputs.any == 'true'
         run: |
-          # 评审 Agent 只能写 .rsi/review.json；仓库里的改动应与评审前一致。
-          python .github/scripts/rsi_report.py guard improve
-          if python .rsi/judge/tools/rsi_score.py compare .rsi/baseline/score.json .rsi/candidate/score.json \
-               --review .rsi/review.json --out .rsi/verdict.json; then
+          # 判定用的 rsi_score.py 来自本 job 检出的基线提交，在打补丁之前运行。
+          mkdir -p .rsi
+          if python tools/rsi_score.py compare "$RUNNER_TEMP/scores/baseline/score.json" "$RUNNER_TEMP/scores/candidate/score.json" \
+               --review "$RUNNER_TEMP/review/review.json" --out .rsi/verdict.json; then
             echo "propose=true" >> "$GITHUB_OUTPUT"
           else
             echo "propose=false" >> "$GITHUB_OUTPUT"
           fi
-
-      - name: Upload artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: rsi-${{ github.run_id }}
-          retention-days: 30
-          path: |
-            .rsi/
-            !.rsi/judge/
-            .agent-out/
+          cp "$RUNNER_TEMP/work/brief.txt" "$RUNNER_TEMP/work/probe-score.json" .rsi/ 2>/dev/null || true
+          cp -r "$RUNNER_TEMP/work/agent-out" .agent-out
+          git apply --index "$RUNNER_TEMP/work/change.patch"
 
       - id: pr
         name: Open PR
         if: steps.gate.outputs.propose == 'true'
         env:
           GH_TOKEN: ${{ secrets.AGENT_GITHUB_TOKEN || github.token }}
+          GH_REPO: ${{ github.repository }}
           PUSH_TOKEN: ${{ secrets.AGENT_GITHUB_TOKEN || github.token }}
           USING_FALLBACK_TOKEN: ${{ secrets.AGENT_GITHUB_TOKEN == '' }}
           BASE_BRANCH: ${{ github.event.repository.default_branch || 'main' }}

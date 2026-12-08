@@ -3,6 +3,7 @@
 
     python .github/scripts/rsi_report.py guard probe     # 试做 / 评审 Agent 不许改仓库里任何文件
     python .github/scripts/rsi_report.py guard improve   # 改进 Agent 不许碰裁判、基准、工作流、字体
+    python .github/scripts/rsi_report.py risky           # 改到红线检查或渲染默认值时退出码为 0
     python .github/scripts/rsi_report.py history > .agent-in/rsi-history.json
     python .github/scripts/rsi_report.py body --run-url URL > .agent-out/pr-final.md
     python .github/scripts/rsi_report.py summary >> "$GITHUB_STEP_SUMMARY"
@@ -141,6 +142,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     g = sub.add_parser("guard")
     g.add_argument("mode", choices=["probe", "improve"])
+    sub.add_parser("risky")
     h = sub.add_parser("history")
     h.add_argument("--repo", default=None)
     b = sub.add_parser("body")
@@ -154,6 +156,8 @@ def main(argv=None):
         for f in bad:
             print(f"✗ 不允许的改动：{f}", file=sys.stderr)
         return 1 if bad else 0
+    if a.cmd == "risky":
+        return 0 if any(HIGH_RISK.match(f) for f in changed_files()) else 1
     if a.cmd == "history":
         import os
         print(json.dumps(history(a.repo or os.environ["GITHUB_REPOSITORY"]), ensure_ascii=False, indent=2))

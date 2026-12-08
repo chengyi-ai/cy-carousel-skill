@@ -8,7 +8,7 @@ RSI（Recursive Self-Improvement，递归自我改进）是在 [Agent 驱动的�
             ┌──────────────────────────────────────────────────────────────┐
             │                                                              │
             ▼                                                              │
- ① 冻结裁判（基线提交的副本）+ 跑固定基准 → 基线分                          │
+ ① 跑固定基准 → 基线分（仅供参考）                                      │
             │                                                              │
             ▼                                                              │
  ② 试做 Agent：只照 SKILL.md 做一套轮播 → 成品 + 卡点.md → 裁判打分          │
@@ -17,7 +17,7 @@ RSI（Recursive Self-Improvement，递归自我改进）是在 [Agent 驱动的�
  ③ 改进 Agent：读卡点、分数、成品图、往期 PR 和维护者意见 → 改一处            │
             │                                                              │
             ▼                                                              │
- ④ 冻结裁判重新跑基准 → 候选分；成图有变化时看图评审 Agent 对比前后           │
+ ④ 独立 job 里的裁判重跑基线与候选；成图有变化时看图评审对比前后             │
             │                                                              │
             ▼                                                              │
  ⑤ 门禁：无新增错误、阻断/建议项不增加、不变慢、评审不说变差 → 提 PR          │
@@ -51,6 +51,7 @@ RSI（Recursive Self-Improvement，递归自我改进）是在 [Agent 驱动的�
 - 严格视觉阻断或建议项总数增加 → 拒绝；
 - 渲染耗时超过基线的 1.5 倍再加 2 秒 → 拒绝；
 - 成图有变化且看图评审判 `worse` → 拒绝；
+- 成图有变化但没有有效的评审结果（评审没运行、没写 `review.json`、`verdict` 不合法）→ 拒绝；
 - 其余情况提 PR，PR 里写明哪些变好了、哪些页的成图有变化。
 
 建议项只作参考（`SKILL.md`：别为凑指标改版式），所以门禁只要求它**不增加**，不要求减少。
@@ -59,10 +60,12 @@ RSI（Recursive Self-Improvement，递归自我改进）是在 [Agent 驱动的�
 
 如果改进 Agent 能改评分标准，最省事的「改进」就是放宽标准。所以：
 
-- 工作流开始时用 `git worktree` 把基线提交检出到 `.rsi/judge/`。基准用例、素材生成、`check_all.py` 和 `rsi_score.py` 都从这份副本里运行；被评的工作区只提供 `scripts/` 里的手排和渲染代码。
+- 运行 Agent 的 job 和打分、判定的 job 分开（`improve`、`review` 运行 Agent；`judge`、`gate` 不运行）。`judge` 和 `gate` 在全新的 runner 上检出基线提交当裁判，只从 `improve` 拿走改动补丁 `change.patch`、从 `review` 拿走 `review.json`。Agent 在自己工作区里改裁判文件、改基线分数，都带不到打分的 job 里；想影响分数只能写进补丁，也就一定出现在 PR 的 diff 里，由维护者审查。
+- 基准用例、素材生成、`check_all.py` 和 `rsi_score.py` 都取裁判这边的；补丁打在另一份副本上，只提供 `scripts/` 里的手排和渲染代码。
 - 改进 Agent 不能修改 `bench/`、`tools/rsi_score.py`、`tests/test_rsi.py`、`.github/`、`LICENSE`、`assets/fonts/`，改了整轮作废。
 - 改到 `check_all.py`、`render.py`、`build.py`、`手排.py` 的 PR 自动加 `risk:high`，并提示审查者对照前后样张。即使本轮评分不受影响，合并后它会成为下一轮的裁判，所以必须人工把关。
-- 试做 Agent 和看图评审 Agent 只能写被忽略的 `.rsi/` 目录，碰了仓库文件即中止。
+- 试做 Agent 只能写被忽略的 `.rsi/` 目录，碰了仓库文件即中止；看图评审 Agent 所在 job 只交出 `review.json`，别的改动不会被用到。
+- 剩下的风险是补丁里的代码在打分时做手脚（例如渲染时改写检查结果）。这类改动一定出现在 PR 的 diff 里，审查时要留意。
 
 ## 防止原地打转
 
@@ -88,7 +91,7 @@ RSI（Recursive Self-Improvement，递归自我改进）是在 [Agent 驱动的�
 | 看本轮发生了什么 | 运行页的 Summary；成品、卡点、前后样张在运行产物 `rsi-<run_id>` 里 |
 | 不接受某个方向 | 关闭 PR 并评论原因，下一轮会读到 |
 | 本地跑基准 | `python tools/rsi_score.py bench --out .rsi/baseline` |
-| 本地比较两次结果 | `python tools/rsi_score.py compare .rsi/baseline/score.json .rsi/candidate/score.json` |
+| 本地比较两次结果 | `python tools/rsi_score.py compare .rsi/baseline/score.json .rsi/candidate/score.json --allow-missing-review`（不加时成图有变化必须给 `--review`） |
 | 新增基准用例或试做题目 | 维护者在 `bench/cases/<名字>/制作.py` 或 `bench/briefs/<名字>.md` 里加；素材只能来自 `bench/make_assets.py` |
 
 ## 局限

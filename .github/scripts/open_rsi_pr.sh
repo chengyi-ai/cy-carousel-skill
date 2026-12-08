@@ -27,7 +27,8 @@ if ! $tests_ok; then
 fi
 
 labels="agent-pr,rsi"
-git -c core.quotePath=false status --porcelain | sed 's/^...//' | grep -Eq '^scripts/(check_all|render|build|手排)\.py$' && labels="${labels},risk:high"
+# 与 PR 说明里的高风险提示共用 rsi_report.py 的 HIGH_RISK 规则。
+if python .github/scripts/rsi_report.py risky; then labels="${labels},risk:high"; fi
 $tests_ok || labels="${labels},agent:failed"
 
 git config user.name "github-actions[bot]"

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """RSI（递归自我改进）评分：给一份 Skill 代码跑固定基准，并比较改动前后。
 
-评分的「裁判」是本文件所在的仓库（RSI 工作流里是冻结在基线提交上的副本）：基准用例 bench/、
+评分的「裁判」是本文件所在的仓库（RSI 工作流里是另一个 job 里全新检出的基线提交，Agent 碰不到）：基准用例 bench/、
 红线检查 scripts/check_all.py 都取裁判这边的；被评的「选手」（--subject）只提供 scripts/ 里的
 手排和渲染代码。这样 Agent 改了 check_all.py 或基准，也改变不了本轮的分数。
 
     python tools/rsi_score.py bench   --subject . --out .rsi/baseline
     python tools/rsi_score.py probe   --subject . --note .rsi/probe --out .rsi/probe-score.json
-    python tools/rsi_score.py compare .rsi/baseline/score.json .rsi/candidate/score.json --out .rsi/verdict.json
+    python tools/rsi_score.py compare .rsi/baseline/score.json .rsi/candidate/score.json --review .rsi/review.json --out .rsi/verdict.json
 
 compare 的退出码：0 表示可以提 PR（没有退步），1 表示有退步。
 """
@@ -136,8 +136,12 @@ def probe(subject, note, out):
     return blob
 
 
-def compare(base, cand, review=None):
-    """改动前后对比。regressions 非空就不提 PR；improvements 写进 PR 说明。"""
+VERDICTS = ("better", "same", "worse")
+
+
+def compare(base, cand, review=None, require_review=True):
+    """改动前后对比。regressions 非空就不提 PR；improvements 写进 PR 说明。
+    成图有变化时必须有合法的看图评审（fail-closed）；require_review=False 只用于本地或算变化页的草稿。"""
     regressions, improvements = [], []
     b, c = base["summary"], cand["summary"]
     base_cases = {x["case"]: x for x in base["cases"]}
@@ -169,8 +173,10 @@ def compare(base, cand, review=None):
         for page, digest in case["page_hashes"].items()
         if base_cases.get(case["case"], {}).get("page_hashes", {}).get(page) != digest
     )
-    if review:
-        verdict = review.get("verdict")
+    verdict = review.get("verdict") if isinstance(review, dict) else None
+    if changed and require_review and verdict not in VERDICTS:
+        regressions.append("成图有变化，但没有有效的看图评审结果（缺 review.json 或 verdict 不是 better/same/worse）")
+    if verdict in VERDICTS:
         if changed and verdict == "worse":
             regressions.append("看图评审认为改动后的页面变差了：" + review.get("reason", "")[:300])
         elif verdict == "better":
@@ -205,6 +211,8 @@ def main(argv=None):
     c.add_argument("base", type=Path)
     c.add_argument("cand", type=Path)
     c.add_argument("--review", type=Path, help="看图评审的 JSON（verdict: better/same/worse）")
+    c.add_argument("--allow-missing-review", action="store_true",
+                   help="成图有变化也不要求看图评审（本地自查、算变化页的草稿用）")
     c.add_argument("--out", type=Path)
     a = ap.parse_args(argv)
     if a.cmd == "bench":
@@ -212,8 +220,11 @@ def main(argv=None):
     elif a.cmd == "probe":
         result = probe(a.subject, a.note, a.out)["summary"]
     else:
-        review = load(a.review) if a.review and a.review.is_file() else None
-        result = compare(load(a.base), load(a.cand), review)
+        try:
+            review = load(a.review) if a.review and a.review.is_file() else None
+        except ValueError:
+            review = None
+        result = compare(load(a.base), load(a.cand), review, not a.allow_missing_review)
         if a.out:
             a.out.parent.mkdir(parents=True, exist_ok=True)
             a.out.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")

@@ -70,6 +70,18 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(changed["decision"], "reject")
         self.assertEqual(changed["changed_pages"], ["c/p01.png"])
 
+    def test_changed_pages_without_valid_review_fail_closed(self):
+        base, cand = score(case()), score(case(hashes={"p01.png": "b"}))
+        for review in (None, {}, {"verdict": "great"}, ["better"]):
+            verdict = SCORE.compare(base, cand, review)
+            self.assertEqual(verdict["decision"], "reject", review)
+            self.assertTrue(any("看图评审" in x for x in verdict["regressions"]))
+        self.assertEqual(SCORE.compare(base, cand, {"verdict": "same"})["decision"], "propose")
+        self.assertEqual(SCORE.compare(base, cand, None, require_review=False)["decision"], "propose")
+
+    def test_unchanged_pages_need_no_review(self):
+        self.assertEqual(SCORE.compare(score(case()), score(case()), None)["decision"], "propose")
+
 
 class GuardTests(unittest.TestCase):
     def test_probe_may_not_touch_the_repo(self):
