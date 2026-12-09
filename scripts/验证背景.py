@@ -44,7 +44,7 @@ def background_rules(data,reports,script,pages_dir):
       big.append({'source_id':e['source_id'],'actual_bounds':bb,'bounds_area':round(area,6),'opaque_area':round(opaque,6),'touches_frame':min(bb[0],bb[1],1440-bb[2],1920-bb[3])<=15,'torn':'torn' in e.get('effects',[]),'cutout':mask.histogram()[0]>0})
   bg=ImageColor.getrgb(p.get('background',cfg.get('background','#000000')));type_='black'
   if full:
-   f=full[0];type_='full-dark' if f['darken']>=.30 else 'full-bright'
+   f=full[0];type_='full-dark' if f['darken']>=FULL_DARK_MIN else 'full-bright'
    if type_=='full-dark' and not .30<=f['darken']<=.70:errors.append(f'P{n:02}整版压暗强度不在30–70%（壁纸例外30–40%）')
   elif min(bg)>180 and paper_pixels>=.12 and luma>=90:type_='paper'
   elif max(bg)<=8 and big:type_='black-big'
@@ -63,12 +63,17 @@ def background_rules(data,reports,script,pages_dir):
     strip=e.get('bg')
     light_strip=light and strip and min(ImageColor.getrgb(strip))>=120 and np.mean(ImageColor.getrgb(strip))>=190 and e.get('effect')!='3d' and e.get('lineheight',e.get('size',60)*1.36)<=e.get('size',60)*1.55
     if strip in ['#000000','#080808',cfg.get('accent')] or light_strip or (3<=e.get('stroke',0)<=5 and e.get('soft_shadow')):continue
-    errors.append(f'P{n:02}亮图文字缺少贴条或3–5px粗描边与投影：{e["text"][:16]}')
+    errors.append(bright_text_error(n,e['text'],full[0]['darken'],luma))
   counts[type_]+=1;rows.append({'page':n,'background_type':type_,'label':LABELS[type_],'pure_black_ratio':round(black,6),'border_black_ratio':round(edgeblack,6),'mean_rgb_brightness':round(luma,3),'light_paper_pixel_ratio':round(paper_pixels,6),'full_image_evidence':full,'large_image_evidence':big,'rendered':str(report_path(reports,n,pages_dir))})
  longest=run=0
  for r in rows:
   run=run+1 if r['background_type']=='black' else 0;longest=max(longest,run)
  return {'passed':not errors,'measurement':{'size':[180,240],'resize':'LANCZOS','classification':'成图纯黑比例/四周3像素黑比例/平均RGB亮度＋重建实际图像alpha几何；full-page须98%实心覆盖；大图墨迹外接框≥50%且实心像素≥28%；标签不能代替证据。'},'counts':counts,'longest_black_run':longest,'quantity_policy':'建议，非硬门槛；暗色篇整版图片建议1–3页，也允许全篇黑底；档案不强制纸张底。','pages':rows,'errors':errors}
+
+FULL_DARK_MIN=.30
+def bright_text_error(n,text,darken,luma):
+ """亮图文字报错：带上当前 darken、页面亮度和阈值，Agent 不用翻源码。"""
+ return f'P{n:02}亮图文字缺少贴条或3–5px粗描边与投影：{text[:16]}（整版图 darken={darken:g} 低于 {FULL_DARK_MIN:g} 被当作亮图，页面平均亮度 {luma:.0f}；把 backdrop 的 darken 提到 0.30–0.70，或给文字加贴条/3–5px 描边＋投影）'
 
 def tone_rules(data,reports,script,pages_dir,background=None):
  """篇级色调：可铺整版照片，不能用亮度均值把亮照片误判成浅色平涂页。"""
