@@ -34,6 +34,8 @@ def ocr_lines(path):
     """Vision 行框（ocr.swift：简体中文优先、再英文）：[{text, box:[x0,y0,x1,y1] 0–1，左上原点}]。"""
     import shutil, tempfile
     if not OCR.exists():
+        if sys.platform != 'darwin' or shutil.which('swiftc') is None:
+            raise SystemExit('对照的文字测量要用 macOS 的 Vision 和 swiftc，当前环境不可用；加 --no-ocr 可只出并排图')
         OCR.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(['swiftc', '-O', str(HERE / 'ocr.swift'), '-o', str(OCR)], check=True)
     with tempfile.TemporaryDirectory() as td:
