@@ -4,29 +4,44 @@ from pathlib import Path
 from PIL import Image,ImageColor,ImageChops,ImageDraw,ImageOps
 import numpy as np
 import hashlib,json
+from functools import lru_cache
+from 成图缓存 import page_pixels
 from 保脸裁切 import local_faces
-from render import processed_image,dark_backdrop,page_config,default_elements,resolved_font,watermark_layer,normalize_tone
+from render import ASSET_KEYS,processed_image,dark_backdrop,page_config,default_elements,resolved_font,watermark_layer,normalize_tone
 LABELS={'black':'纯黑底','full-dark':'整版压暗图','full-bright':'整版亮图','black-big':'黑底＋半页以上大图','paper':'浅色／纸张底'}
 
 def report_path(reports,n,pages_dir):
  r=next(v for v in reports if v['page']==n)
  return Path(r.get('output_file',pages_dir/f'p{n:02}.png'))
 
-def visual_image(e,script,cfg):
- x,y,w,h=e['box']
- if e['kind']=='dark_backdrop':im,_=dark_backdrop(e,script.parent,1440,1920,cfg)
- else:im=processed_image(e,script.parent,(round(w*1440),round(h*1920)),cfg)
+def mask_bounds(e,im):
+ x,y=e['box'][:2]
  a=im.getchannel('A').point(lambda v:255 if v>=128 else 0);bb=a.getbbox()
  bounds=[round(x*1440)+bb[0],round(y*1920)+bb[1],round(x*1440)+bb[2],round(y*1920)+bb[3]] if bb else None
- return im,a,bounds
+ return a,bounds
+
+@lru_cache(maxsize=64)
+def _visual_mask(element,script,cfg,assets):
+ e,cfg=json.loads(element),json.loads(cfg);record=None
+ if e['kind']=='dark_backdrop':im,record=dark_backdrop(e,script.parent,1440,1920,cfg)
+ else:im=processed_image(e,script.parent,(round(e['box'][2]*1440),round(e['box'][3]*1920)),cfg)
+ return (*mask_bounds(e,im),record)
+
+def visual_mask(e,script,cfg):
+ """重建图片的实心 mask、外接框和压暗底记录；几项规则查的是同一张图，一次检查内只重建一次（check_note 开头清空）。素材换了路径、大小或修改时间就重建。"""
+ assets=[]
+ for key in ASSET_KEYS:
+  if isinstance(e.get(key),str):
+   f=asset_path(script.parent,e[key]);st=f.stat() if f.is_file() else None
+   assets.append((key,str(f),st and st.st_size,st and st.st_mtime_ns))
+ return _visual_mask(json.dumps(e,ensure_ascii=False,sort_keys=True),script,json.dumps(cfg,ensure_ascii=False,sort_keys=True),tuple(assets))
 
 def background_rules(data,reports,script,pages_dir):
  rows=[];errors=[];counts={k:0 for k in LABELS}
  for n,p in enumerate(data['pages'],1):
   if p['layout']=='cover':continue
   cfg=page_config(data.get('config',{}),p);es=p.get('elements',default_elements(p));r=next(v for v in reports if v['page']==n)
-  with Image.open(report_path(reports,n,pages_dir)) as im:
-   a=np.asarray(ImageOps.contain(im.convert('RGB'),(180,240),Image.Resampling.LANCZOS));bright=a.mean(axis=2)
+  a=page_pixels(report_path(reports,n,pages_dir),(180,240));bright=a.mean(axis=2)
   black=float((a.max(axis=2)<=8).mean());edge=np.concatenate([a[:3].reshape(-1,3),a[-3:].reshape(-1,3),a[:, :3].reshape(-1,3),a[:,-3:].reshape(-1,3)])
   edgeblack=float((edge.max(axis=1)<=8).mean());luma=float(bright.mean());paper_pixels=float(((a.min(axis=2)>140)&(a.max(axis=2)-a.min(axis=2)<60)).mean())
   full=[];big=[]
@@ -34,10 +49,10 @@ def background_rules(data,reports,script,pages_dir):
    if e['kind'] not in ['image','dark_backdrop']:continue
    x,y,w,h=e['box']
    if e.get('role')=='background' and x<=.005 and y<=.005 and x+w>=.995 and y+h>=.995:
-    _,mask,bb=visual_image(e,script,cfg);opaque=mask.histogram()[255]/(1440*1920)
+    mask,bb,_=visual_mask(e,script,cfg);opaque=mask.histogram()[255]/(1440*1920)
     if opaque>=.98:full.append({'source_id':e['source_id'],'darken':e.get('darken',0),'opaque_area':opaque,'kind':e['kind']})
    if e.get('role')=='background' or e.get('major_image'):
-    _,mask,bb=visual_image(e,script,cfg)
+    mask,bb,_=visual_mask(e,script,cfg)
     if bb:
      area=(bb[2]-bb[0])*(bb[3]-bb[1])/(1440*1920);opaque=mask.histogram()[255]/(1440*1920)
      if area>=.5 and opaque>=.28:
@@ -93,11 +108,10 @@ def tone_rules(data,reports,script,pages_dir,background=None):
    full=[]
    for e in es:
     if e['kind'] in ('image','dark_backdrop') and e.get('box')==[0,0,1,1]:
-     _,mask,_=visual_image(e,script,cfg)
+     mask,_,_=visual_mask(e,script,cfg)
      if mask.histogram()[255]/(1440*1920)>=.98:full.append(e)
    kind=('full-dark' if full[-1].get('darken',0)>=.3 else 'full-bright') if full else ('paper' if is_light(bg) else 'black')
-  with Image.open(report_path(reports,n,pages_dir)) as im:
-   pixels=np.asarray(ImageOps.contain(im.convert('RGB'),(180,240),Image.Resampling.LANCZOS),dtype=float)
+  pixels=page_pixels(report_path(reports,n,pages_dir),(180,240)).astype(float)
   flat=[]
   if not full and is_light(bg):flat.append({'kind':'background','color':list(bg)})
   for e in es:
@@ -129,11 +143,11 @@ def backdrop_rules(data,reports,script,pages_dir):
     if any(min(x+w,t['box'][0]+t['box'][2])>max(x,t['box'][0]) and min(y+h,t['box'][1]+t['box'][3])>max(y,t['box'][1]) for t in texts):errors.append(f'P{n:02}硬边非黑矩形压在文字下面')
    if e['kind']=='dark_backdrop':
     try:
-     im,rec=dark_backdrop(e,script.parent,1440,1920,cfg);records.append(rec)
+     _,_,rec=visual_mask(e,script,cfg);records.append(rec)
      if not rec['full_page'] and (rec['top_bottom_alpha']!=[0,0] or rec['fade_fraction']<.25):errors.append(f'P{n:02}压暗底未实际渐变')
     except ValueError as err:errors.append(f'P{n:02} {err}')
    elif e['kind']=='image' and e.get('role')=='background' and e['box']!=[0,0,1,1]:
-    x,y,w,h=e['box'];im,mask,_=visual_image(e,script,cfg);hard=float(np.mean(np.asarray(mask)[0]>128))>.85 and float(np.mean(np.asarray(mask)[-1]>128))>.85
+    x,y,w,h=e['box'];mask,_,_=visual_mask(e,script,cfg);hard=float(np.mean(np.asarray(mask)[0]>128))>.85 and float(np.mean(np.asarray(mask)[-1]>128))>.85
     # 毛边、抠图本身不是悬浮硬矩形。检测相交文字实际框的面积>20%。
     if hard and not e.get('effects') and not e.get('mask'):
      for t in texts:
@@ -153,7 +167,7 @@ def variation_rules(data,reports,script,pages_dir):
     if 'MaShanZheng' in fi['path']:
      x,y,w,h=e['box'];brush.append({'text':e['text'],'box':e['box'],'size':e['size']});sizes.append(e['size'])
    if e['kind']=='image' and e.get('object_role')=='eye-miniature':
-    _,_,bb=visual_image(e,script,cfg);width=(bb[2]-bb[0])/1440 if bb else 0
+    _,bb,_=visual_mask(e,script,cfg);width=(bb[2]-bb[0])/1440 if bb else 0
     eye.append({'source_id':e['source_id'],'actual_ink_width_ratio':round(width,6),'eye_count':e.get('eye_count'),'shadow':bool(e.get('soft_shadow'))})
     small+=width<.5
    if e['kind']=='disc_portrait':
