@@ -7,7 +7,7 @@ import hashlib,json
 from functools import lru_cache
 from 成图缓存 import page_pixels
 from 保脸裁切 import local_faces
-from render import processed_image,dark_backdrop,page_config,default_elements,resolved_font,watermark_layer,normalize_tone
+from render import ASSET_KEYS,processed_image,dark_backdrop,page_config,default_elements,resolved_font,watermark_layer,normalize_tone
 LABELS={'black':'纯黑底','full-dark':'整版压暗图','full-bright':'整版亮图','black-big':'黑底＋半页以上大图','paper':'浅色／纸张底'}
 
 def report_path(reports,n,pages_dir):
@@ -21,15 +21,20 @@ def mask_bounds(e,im):
  return a,bounds
 
 @lru_cache(maxsize=64)
-def _visual_mask(element,script,cfg):
+def _visual_mask(element,script,cfg,assets):
  e,cfg=json.loads(element),json.loads(cfg);record=None
  if e['kind']=='dark_backdrop':im,record=dark_backdrop(e,script.parent,1440,1920,cfg)
  else:im=processed_image(e,script.parent,(round(e['box'][2]*1440),round(e['box'][3]*1920)),cfg)
  return (*mask_bounds(e,im),record)
 
 def visual_mask(e,script,cfg):
- """重建图片的实心 mask、外接框和压暗底记录；几项规则查的是同一张图，一次检查内只重建一次（check_note 开头清空）。"""
- return _visual_mask(json.dumps(e,ensure_ascii=False,sort_keys=True),script,json.dumps(cfg,ensure_ascii=False,sort_keys=True))
+ """重建图片的实心 mask、外接框和压暗底记录；几项规则查的是同一张图，一次检查内只重建一次（check_note 开头清空）。素材换了路径、大小或修改时间就重建。"""
+ assets=[]
+ for key in ASSET_KEYS:
+  if isinstance(e.get(key),str):
+   f=asset_path(script.parent,e[key]);st=f.stat() if f.is_file() else None
+   assets.append((key,str(f),st and st.st_size,st and st.st_mtime_ns))
+ return _visual_mask(json.dumps(e,ensure_ascii=False,sort_keys=True),script,json.dumps(cfg,ensure_ascii=False,sort_keys=True),tuple(assets))
 
 def background_rules(data,reports,script,pages_dir):
  rows=[];errors=[];counts={k:0 for k in LABELS}

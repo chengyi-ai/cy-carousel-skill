@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import render as RD  # noqa: E402
 import 成图缓存  # noqa: E402
+import 验证背景  # noqa: E402
 
 CFG = {"accent": "#00E5FF", "tone": "暗"}
 
@@ -60,6 +61,15 @@ class SpeedEquivalenceTests(unittest.TestCase):
             self.assertEqual((pixels.shape, int(pixels.min())), ((240, 180, 3), 255))
             with self.assertRaises(ValueError):
                 pixels[0, 0] = np.zeros(3)
+
+    def test_visual_mask_follows_asset_changes(self):
+        with tempfile.TemporaryDirectory() as td:
+            script, asset = Path(td) / "页面脚本.json", Path(td) / "a.png"
+            element = {"kind": "image", "path": "a.png", "box": [0, 0, 1, 1], "fit": "contain"}
+            Image.new("RGBA", (1440, 1920), (255, 0, 0, 0)).save(asset)
+            self.assertIsNone(验证背景.visual_mask(element, script, {"cover_only": False})[1])
+            Image.new("RGBA", (1440, 1920), (255, 0, 0, 255)).save(asset)
+            self.assertEqual(验证背景.visual_mask(element, script, {"cover_only": False})[1], [0, 0, 1440, 1920])
 
     def test_pages_before_a_failure_are_fully_saved(self):
         good = {"layout": "cover", "elements": [{"kind": "text", "text": "好", "box": [.1, .1, .8, .2]}]}
