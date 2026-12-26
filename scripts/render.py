@@ -3,9 +3,10 @@
 from io_paths import asset_path
 from PIL import Image,ImageDraw,ImageFont,ImageOps,ImageEnhance,ImageFilter,ImageChops
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 from 图像等比 import ratio_audit,fit_geometry
 from 保脸裁切 import local_faces,safe_focus
-import argparse,json,re,math,random,hashlib,warnings,colorsys
+import argparse,json,os,re,math,random,hashlib,warnings,colorsys
 import numpy as np
 FONT_ROOT=Path(__file__).resolve().parents[1]/'assets/fonts'
 SKILL_ROOT=Path(__file__).resolve().parents[1]
@@ -151,6 +152,11 @@ def ink_box(face,char,stroke=0):
  bounds=mask.getbbox()
  return tuple(bounds[i]+offset[i%2] for i in range(4)) if bounds else None
 
+def composite_at(canvas,layer,pos):
+ """把小图层叠到画布 pos 处；超出画布四边的部分直接裁掉。"""
+ x,y=pos;box=(max(0,-x),max(0,-y),min(layer.width,canvas.width-x),min(layer.height,canvas.height-y))
+ if box[0]<box[2] and box[1]<box[3]:canvas.alpha_composite(layer.crop(box),(x+box[0],y+box[1]))
+
 def draw_3d_text(canvas,e,cfg,W,H,audit):
  """45度逐像素挤出；马善政清晰版B，仅1px同色加粗，无外描边。"""
  light=normalize_tone(cfg.get('tone','暗'))=='浅'
@@ -165,15 +171,20 @@ def draw_3d_text(canvas,e,cfg,W,H,audit):
  face=Image.new('RGBA',canvas.size);records=[];draw_text(face,plain,cfg,W,H,records)
  mask=face.getchannel('A');dx,dy=[round(v*scale) for v in shadow['offset']]
  blur=shadow['blur']*scale
- soft=Image.new('RGBA',canvas.size,shadow['color'])
- soft.putalpha(mask.filter(ImageFilter.GaussianBlur(blur)).point(lambda a:round(a*shadow['opacity'])))
+ # 只处理有字的区域：外扩到模糊半径 4 倍以外后，局部模糊与整张画布模糊逐像素相同；完全透明处叠加不改变画布。
+ ink=mask.getbbox();mask=mask.crop(ink) if ink else None
+ pad=math.ceil(blur*4)+8;area=(max(0,ink[0]-pad),max(0,ink[1]-pad),min(canvas.width,ink[2]+pad),min(canvas.height,ink[3]+pad)) if ink else None
  if e.get('bg'):
   x,y,w,h=e['box'];ImageDraw.Draw(canvas).rectangle((x*W,y*H,(x+w)*W,(y+h)*H),fill=e['bg'])
- canvas.alpha_composite(soft,(dx,dy))
- solid=Image.new('RGBA',canvas.size,e.get('shadow_color','#D4CDBF' if light else '#0C0C0C'));solid.putalpha(mask)
  steps=round(depth*scale)
- for offset in range(steps,0,-1):canvas.alpha_composite(solid,(offset,offset))
- canvas.alpha_composite(face)
+ if ink:
+  spread=Image.new('L',(area[2]-area[0],area[3]-area[1]));spread.paste(mask,(ink[0]-area[0],ink[1]-area[1]))
+  soft=Image.new('RGBA',spread.size,shadow['color'])
+  soft.putalpha(spread.filter(ImageFilter.GaussianBlur(blur)).point(lambda a:round(a*shadow['opacity'])))
+  composite_at(canvas,soft,(area[0]+dx,area[1]+dy))
+  solid=Image.new('RGBA',mask.size,e.get('shadow_color','#D4CDBF' if light else '#0C0C0C'));solid.putalpha(mask)
+  for offset in range(steps,0,-1):composite_at(canvas,solid,(ink[0]+offset,ink[1]+offset))
+  canvas.alpha_composite(face.crop(ink),ink[:2])
  record=records[0];bounds=record['ink_bounds']
  if bounds:
   effect_bounds=[min(bounds[0],bounds[0]+dx-3*blur),min(bounds[1],bounds[1]+dy-3*blur),
@@ -640,13 +651,20 @@ def reusable(old,path,inputs):
  if not old or old.get('inputs_sha256')!=inputs or not path.is_file():return False
  return hashlib.sha256(path.read_bytes()).hexdigest()==old.get('sha256')
 
+def save_page(im,path):
+ im.save(path);return hashlib.sha256(path.read_bytes()).hexdigest()
+
 def render(script,out,width=1440,assets_root=None,changed_only=False):
  """changed_only=True：只重渲指纹变了的页，其余页沿用上一次的成图和报告（成图 SHA256 对不上也重渲）。"""
+ # 排版逐页进行（字体对象不能跨线程共用），PNG 压缩放到后台线程；离开 with 时已全部写完，中途报错也一样。
+ with ThreadPoolExecutor(max(1,min(4,os.cpu_count() or 1))) as saver:return render_pages(script,out,width,assets_root,changed_only,saver)
+
+def render_pages(script,out,width,assets_root,changed_only,saver):
  from io_paths import set_assets_root
  set_assets_root(assets_root)
  data=json.loads(script.read_text(encoding='utf-8'));cfg={'accent':'#FCF374','background':'#000000','account_name':'{账号名}','series_name':'{系列名}','bookmark':False,'watermark_style':'neutral',**data.get('config',{})}
  if width!=1440:raise ValueError('成品固定1440×1920；预览另用拼图脚本等比裁切')
- W=width;H=width*4//3;out.mkdir(parents=True,exist_ok=True);reports=[]
+ W=width;H=width*4//3;out.mkdir(parents=True,exist_ok=True);reports=[];saving=[]
  previous={}
  if changed_only and (out/'render-report.json').is_file():
   try:previous={r['page']:r for r in json.loads((out/'render-report.json').read_text(encoding='utf-8'))}
@@ -732,9 +750,10 @@ def render(script,out,width=1440,assets_root=None,changed_only=False):
   if p.get('watermark',True):
    layer,wm=watermark_layer(pcfg,W,H);im.alpha_composite(layer)
   else:wm=None
-  path=out/f'p{i:02}.png';im.convert('RGB').save(path);reports.append({'page':i,'layout':p['layout'],'size':[W,H],'sha256':hashlib.sha256(path.read_bytes()).hexdigest(),'text':audit,'collisions':collisions,
+  path=out/f'p{i:02}.png';saving.append((len(reports),saver.submit(save_page,im.convert('RGB'),path)));reports.append({'page':i,'layout':p['layout'],'size':[W,H],'sha256':None,'text':audit,'collisions':collisions,
    'page_script_sha256':hashlib.sha256(json.dumps(p,ensure_ascii=False,sort_keys=True).encode()).hexdigest(),'config_script_sha256':hashlib.sha256(json.dumps(data.get('config',{}),ensure_ascii=False,sort_keys=True).encode()).hexdigest(),'image_transforms':transform_audit,'images':image_audit,'components':component_audit,'watermark':wm,'image_elements':sum(v['visible'] for v in image_audit),
    'image_area_ratio':round(coverage.histogram()[255]/(W*H),6),'inputs_sha256':inputs,'reused':False})
+ for index,job in saving:reports[index]['sha256']=job.result()
  for stale in sorted(out.glob('p*.png')):
   m=re.fullmatch(r'p(\d{2,})\.png',stale.name)
   if m and int(m.group(1))>len(data['pages']):stale.unlink()   # 删了页：清掉多出来的旧成图，免得预览和打包拼进去

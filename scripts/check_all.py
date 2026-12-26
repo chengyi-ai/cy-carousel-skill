@@ -9,6 +9,7 @@ from 验证背景 import background_rules,backdrop_rules,geometry_rules,tone_rul
 from 验证排版 import richness_rules,alternation_rules,color_hierarchy_rules,watermark_rules
 from 浅色排版 import light_editorial_rules,face_text_rules
 from 验证留白 import check as whitespace_check
+import 成图缓存,验证背景
 
 
 PAGE_COUNTER=re.compile(r'^\s*\d{1,2}\s*/\s*\d{1,2}\s*$|第\s*\d+\s*页')
@@ -36,6 +37,7 @@ def red_lines(n,p,r):
 
 
 def check_note(script,pages,report=None,assets_root=None,products=False,strict_visual=False):
+ 成图缓存.clear();验证背景._visual_mask.cache_clear()
  script=Path(script).resolve();pages=Path(pages).resolve();report=Path(report or pages/'render-report.json')
  set_assets_root(assets_root);data=json.loads(script.read_text(encoding='utf-8'));reports=json.loads(report.read_text(encoding='utf-8'))
  if products:

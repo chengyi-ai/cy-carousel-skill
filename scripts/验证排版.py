@@ -8,11 +8,11 @@ from collections import Counter
 import argparse,tempfile,json
 from PIL import Image,ImageColor,ImageDraw,ImageChops,ImageOps
 import numpy as np
+from 成图缓存 import page_pixels
 from render import render,draw_text,font,default_elements,processed_image,page_config,disc_portrait,muted_accent,watermark_layer,normalize_tone
 
-def colorfulness(image):
- a=np.asarray(ImageOps.contain(image.convert('RGB'),(360,480),Image.Resampling.LANCZOS),dtype=np.float64)
- r,g,b=a.transpose(2,0,1);rg=np.abs(r-g);yb=np.abs(.5*(r+g)-b)
+def colorfulness(pixels):
+ r,g,b=pixels.astype(np.float64).transpose(2,0,1);rg=np.abs(r-g);yb=np.abs(.5*(r+g)-b)
  return float(np.hypot(rg.std(),yb.std())+.3*np.hypot(rg.mean(),yb.mean()))
 
 def watermark_rules(data):
@@ -22,12 +22,13 @@ def watermark_rules(data):
   if not p.get('watermark',True):continue
   cfg=page_config(data.get('config',{}),p)
   layer,_=watermark_layer(cfg,1440,1920);mask=layer.getchannel('A').point(lambda a:255 if a>=64 else 0)
+  spot=mask.getbbox() or (0,0,1,1);mask=mask.crop(spot)   # 碰撞只可能发生在署名自己的范围内
   for e in p.get('elements',[]):
    if e['kind'] not in ['text','caption']:continue
    e={**e};e.pop('bg',None)
    if e['kind']=='caption':e={'size':28,'font':'sans','spacing':0,'lineheight':36,**e}
    ink=Image.new('RGBA',(1440,1920));draw_text(ink,e,cfg,1440,1920,[])
-   overlap=ImageChops.multiply(ink.getchannel('A').point(lambda a:255 if a>=128 else 0),mask).histogram()[255]
+   overlap=ImageChops.multiply(ink.crop(spot).getchannel('A').point(lambda a:255 if a>=128 else 0),mask).histogram()[255]
    if overlap: hits.append({'page':n,'text':e['text'],'actual_ink_overlap_pixels':overlap});errors.append(f'P{n:02}署名覆盖文字墨迹：{e["text"][:20]}')
  return {'passed':not errors,'collisions':hits,'errors':errors}
 
@@ -40,8 +41,7 @@ def color_hierarchy_rules(data,reports,script,pages_dir):
   cfg=page_config(data.get('config',{}),p);primary=cfg['accent'];second=cfg.get('secondary_accent','#FF4D4D')
   record=next((r for r in reports if r.get('page')==number),{})
   rendered=Path(record.get('output_file',pages_dir/f'p{number:02}.png'))
-  with Image.open(rendered) as image:
-   a=np.asarray(ImageOps.contain(image.convert('RGB'),(360,480),Image.Resampling.LANCZOS),dtype=float)
+  a=page_pixels(rendered,(360,480)).astype(float)
   ratio=lambda color:float(np.mean(np.linalg.norm(a-np.array(ImageColor.getrgb(color)),axis=2)<70))
   area=ratio(primary);second_area=ratio(second);groups=[];keywords=[];large=[];second_items=[]
   elements=p.get('elements',default_elements(p))
@@ -148,9 +148,8 @@ def richness_rules(data,reports,script,pages_dir):
   if p['layout']=='cover':continue
   record=next((r for r in reports if r.get('page')==number),{})
   rendered=Path(record.get('output_file',pages_dir/f'p{number:02}.png'))
-  with Image.open(rendered) as image:
-   arr=np.asarray(ImageOps.contain(image.convert('RGB'),(360,480),Image.Resampling.LANCZOS))
-   black=float(np.mean(arr.max(axis=2)<=8));exact=float(np.mean(arr.max(axis=2)==0));cf=colorfulness(image)
+  arr=page_pixels(rendered,(360,480))
+  black=float(np.mean(arr.max(axis=2)<=8));exact=float(np.mean(arr.max(axis=2)==0));cf=colorfulness(arr)
   W,H=1440,1920;heroes=[];rectangles=0;colored=[];backgrounds=[];circles=0
   for e in elements:
    if e['kind']=='ellipse' and e.get('circle_backdrop'):circles+=1
