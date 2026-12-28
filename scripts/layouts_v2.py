@@ -11,13 +11,12 @@
 由 build.py 调用：build_page(i, page, ctx, T)，T 是 build 模块，共用断行和测量函数。
 """
 from pathlib import Path
-import copy, hashlib, math, re
+import hashlib, math, re
 import numpy as np
 from PIL import Image, ImageDraw
 
 import render as RD
 from 保脸裁切 import local_faces, safe_focus
-from 图像等比 import fit_geometry
 
 W, H = 1440, 1920
 L, R = 0.056, 0.944
@@ -164,7 +163,7 @@ class Occ:
 
     def add_photo(self, spec, root, box, faces_pad=0.02):
         """照片只把亮处和人脸当障碍：暗处（背景、深色衣服）允许文字压上去，像原版那样图文交叠。"""
-        from PIL import ImageFilter, ImageOps
+        from PIL import ImageFilter
         try:
             _, win, (tw, th) = cover_window(spec, root, box)
             with Image.open(root / spec['path']) as im:
@@ -185,10 +184,6 @@ class Occ:
                 self.add_box([f[0] - faces_pad, f[1] - faces_pad, f[2] + 2 * faces_pad, f[3] + 2 * faces_pad])
         except Exception:
             self.add_box(box)
-
-    def blocked(self, box):
-        x, y, w, h = box
-        return self.g[self.rows(y, y + h), max(0, int(x * GW)):min(GW, math.ceil((x + w) * GW))].any()
 
 
 # ---------------------------------------------------------------- 图片

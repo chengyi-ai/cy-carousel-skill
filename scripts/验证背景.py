@@ -1,13 +1,13 @@
 from io_paths import asset_path
 """混合背景/无灰卡片/标题变化验收：使用成图像素与实际alpha，而非声明标签。"""
 from pathlib import Path
-from PIL import Image,ImageColor,ImageChops,ImageDraw,ImageOps
+from PIL import Image,ImageColor,ImageOps
 import numpy as np
 import hashlib,json
 from functools import lru_cache
 from 成图缓存 import page_pixels
 from 保脸裁切 import local_faces
-from render import ASSET_KEYS,processed_image,dark_backdrop,page_config,default_elements,resolved_font,watermark_layer,normalize_tone
+from render import ASSET_KEYS,processed_image,dark_backdrop,page_config,default_elements,resolved_font,normalize_tone
 LABELS={'black':'纯黑底','full-dark':'整版压暗图','full-bright':'整版亮图','black-big':'黑底＋半页以上大图','paper':'浅色／纸张底'}
 
 def report_path(reports,n,pages_dir):

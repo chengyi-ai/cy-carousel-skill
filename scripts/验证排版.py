@@ -6,7 +6,7 @@ python3 scripts/验证排版.py 页面脚本.json --report pages/render-report.j
 from pathlib import Path
 from collections import Counter
 import argparse,tempfile,json
-from PIL import Image,ImageColor,ImageDraw,ImageChops,ImageOps
+from PIL import Image,ImageColor,ImageChops
 import numpy as np
 from 成图缓存 import page_pixels
 from render import render,draw_text,font,default_elements,processed_image,page_config,disc_portrait,muted_accent,watermark_layer,normalize_tone
