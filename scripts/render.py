@@ -9,7 +9,6 @@ from 保脸裁切 import local_faces,safe_focus
 import argparse,json,os,re,math,random,hashlib,warnings,colorsys
 import numpy as np
 FONT_ROOT=Path(__file__).resolve().parents[1]/'assets/fonts'
-SKILL_ROOT=Path(__file__).resolve().parents[1]
 TITLE_FONT_KEYS={'headline','cover-title','heading'}
 def normalize_tone(value):
  return {'light':'浅','dark':'暗','浅':'浅','暗':'暗'}.get(value,value)
@@ -129,7 +128,6 @@ def page_config(config,page):
  if config.get('fonts') or override.get('fonts'):
   merged['fonts']={**config.get('fonts',{}),**override.get('fonts',{})}
  return merged
-def rgba(c):return c if isinstance(c,tuple) else c
 
 def muted_accent(color):
  from PIL import ImageColor

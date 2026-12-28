@@ -2,7 +2,7 @@
 """统一图文检查：不修改输入；技术验收与人工事实/视觉验收分开。"""
 import argparse,json,hashlib,re,sys
 from pathlib import Path
-from PIL import Image,ImageColor
+from PIL import Image
 from io_paths import set_assets_root,asset_path,check_relative_spec
 from render import page_config,normalize_tone,default_elements
 from 验证背景 import background_rules,backdrop_rules,geometry_rules,tone_rules,variation_rules
